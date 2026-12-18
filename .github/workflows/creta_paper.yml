@@ -2,15 +2,23 @@ name: CRETA Bot v6 Paper Trade (INR)
 
 on:
   schedule:
-    - cron: "0 */6 * * *"   # Continuous ~6-hour burst (350 min) every 6 hours
+    - cron: "0 */6 * * *"   # 24/7 operation: chains ~6-hour bursts (350 min) every 6 hours
   workflow_dispatch:
     inputs:
+      trade_start_date_ist:
+        description: "Trade window START DATE in IST (YYYY-MM-DD, e.g. 2026-12-19; blank = all dates)"
+        default: ""
+        required: false
+      trade_end_date_ist:
+        description: "Trade window END DATE in IST (YYYY-MM-DD, e.g. 2026-12-25; blank = all dates)"
+        default: ""
+        required: false
       trade_start_ist:
-        description: "Trade window START in IST (HH:MM, e.g. 09:30)"
+        description: "Trade window START TIME in IST (HH:MM, e.g. 09:30; blank = 24/7)"
         default: ""
         required: false
       trade_end_ist:
-        description: "Trade window END in IST (HH:MM, e.g. 23:30)"
+        description: "Trade window END TIME in IST (HH:MM, e.g. 23:30; blank = 24/7)"
         default: ""
         required: false
       capital_inr:
@@ -52,6 +60,8 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
+          TRADE_START_DATE_IST: ${{ github.event.inputs.trade_start_date_ist || vars.TRADE_START_DATE_IST || '' }}
+          TRADE_END_DATE_IST: ${{ github.event.inputs.trade_end_date_ist || vars.TRADE_END_DATE_IST || '' }}
           TRADE_START_IST: ${{ github.event.inputs.trade_start_ist || vars.TRADE_START_IST || '' }}
           TRADE_END_IST: ${{ github.event.inputs.trade_end_ist || vars.TRADE_END_IST || '' }}
           CRETA_CAPITAL_INR: ${{ github.event.inputs.capital_inr || '100000' }}
