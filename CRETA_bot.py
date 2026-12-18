@@ -12,6 +12,7 @@ Includes all merged updates & bug fixes:
   9. 4-source RSS news corroboration (2-source rule) + Fear & Greed circuit breaker
  10. Burst-mode polling (`--burst-minutes 14`) for GitHub Actions paper trading
  11. Dual Telegram alerts: sends to both TELEGRAM_CHAT_ID and TELEGRAM_GROUP_ID
+ 12. Sends a PNG session-start card with IST date & time at the start of every session
 
 Paper Trade (Default Safe Mode):
   DRY_RUN=true python CRETA_bot.py --burst-minutes 14
@@ -32,12 +33,14 @@ import threading
 import time
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
+from io import BytesIO
 from zoneinfo import ZoneInfo
 
 import feedparser
 import numpy as np
 import pandas as pd
 import requests
+from PIL import Image, ImageDraw
 
 from coindcx_compliance import validate_coindcx_trade
 
@@ -139,16 +142,18 @@ LIVE_PRICES: dict[str, float] = {}
 
 
 # --- Telegram Notifier (Personal Chat ID + Group ID) ---
-def send_telegram(message: str):
-    if not TELEGRAM_BOT_TOKEN:
-        return
+def _get_telegram_recipients() -> list[str]:
     recipients = []
     for cid in (TELEGRAM_CHAT_ID, TELEGRAM_GROUP_ID):
         if cid and cid not in recipients:
             recipients.append(cid)
-    if not recipients:
+    return recipients
+
+
+def send_telegram(message: str):
+    if not TELEGRAM_BOT_TOKEN:
         return
-    for chat_id in recipients:
+    for chat_id in _get_telegram_recipients():
         try:
             requests.post(
                 f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
@@ -157,6 +162,56 @@ def send_telegram(message: str):
             )
         except Exception as e:
             print(f"[Telegram Error] ({chat_id}) {e}")
+
+
+def send_session_start_png(state: dict):
+    """Generates a PNG session-start card with date & time and sends it to Telegram."""
+    if not TELEGRAM_BOT_TOKEN:
+        return
+    recipients = _get_telegram_recipients()
+    if not recipients:
+        return
+
+    now_ist = datetime.now(IST)
+    mode_label = "PAPER TRADE" if DRY_RUN else "LIVE"
+    date_str = now_ist.strftime("%d %b %Y")
+    time_str = now_ist.strftime("%I:%M:%S %p IST")
+
+    img = Image.new("RGB", (680, 320), color=(15, 23, 42))
+    draw = ImageDraw.Draw(img)
+
+    # Header bar
+    draw.rectangle([0, 0, 680, 72], fill=(16, 185, 129) if DRY_RUN else (239, 68, 68))
+    draw.text((28, 24), f"CRETA v6  |  SESSION STARTED ({mode_label})", fill=(255, 255, 255))
+
+    # Session details
+    lines = [
+        f"Date          :  {date_str}",
+        f"Time          :  {time_str}",
+        f"Open Trades   :  {len(state.get('open_positions', []))}",
+        f"Trades Today  :  {state.get('trades_today', 0)}",
+        f"Capital Used  :  INR {state.get('used_capital_inr', 0.0):,.2f}",
+    ]
+    y = 105
+    for line in lines:
+        draw.text((32, y), line, fill=(226, 232, 240))
+        y += 38
+
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+    caption = f"✅ *CRETA v6 Session Started* (`{mode_label}`)\n📅 {date_str} | 🕒 {time_str}"
+
+    for chat_id in recipients:
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto",
+                data={"chat_id": chat_id, "caption": caption, "parse_mode": "Markdown"},
+                files={"photo": ("session_start.png", png_bytes, "image/png")},
+                timeout=15,
+            )
+        except Exception as e:
+            print(f"[Telegram PNG Error] ({chat_id}) {e}")
 
 
 # --- Optional WebSocket Listener (CoinDCX Socket.IO v2.4.0 compatible) ---
@@ -993,6 +1048,7 @@ if __name__ == "__main__":
     start_ws_listener()
     state_init = load_state()
     auto_reconcile_positions(state_init)
+    send_session_start_png(state_init)
 
     if "--burst-minutes" in sys.argv:
         idx = sys.argv.index("--burst-minutes")
