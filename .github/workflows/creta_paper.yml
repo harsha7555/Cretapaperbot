@@ -1,0 +1,69 @@
+name: CRETA Bot v6 Paper Trade (INR)
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"   # Continuous 14-min burst polling every 15 min
+  workflow_dispatch:
+    inputs:
+      trade_start_ist:
+        description: "Trade window START in IST (HH:MM, e.g. 09:30)"
+        default: ""
+        required: false
+      trade_end_ist:
+        description: "Trade window END in IST (HH:MM, e.g. 23:30)"
+        default: ""
+        required: false
+      capital_inr:
+        description: "Paper trading capital in INR"
+        default: "100000"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  paper_trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code (main)
+        uses: actions/checkout@v4
+
+      - name: Restore state from dedicated state branch
+        run: |
+          git fetch origin state 2>/dev/null || true
+          if git rev-parse --verify origin/state >/dev/null 2>&1; then
+            git show origin/state:creta_state.json > creta_state.json 2>/dev/null || true
+            git show origin/state:creta_auto_trades.csv > creta_auto_trades.csv 2>/dev/null || true
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests feedparser pandas numpy
+
+      - name: Run CRETA v6 Paper Trade (14-min burst, 15s checks)
+        env:
+          DRY_RUN: "true"
+          IP_BOUND_CONFIRMED: "false"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
+          TRADE_START_IST: ${{ github.event.inputs.trade_start_ist || vars.TRADE_START_IST || '' }}
+          TRADE_END_IST: ${{ github.event.inputs.trade_end_ist || vars.TRADE_END_IST || '' }}
+          CRETA_CAPITAL_INR: ${{ github.event.inputs.capital_inr || '100000' }}
+        run: python CRETA_bot.py --burst-minutes 14
+
+      - name: Save state to dedicated state branch (keeps main clean)
+        run: |
+          git config user.name "CRETA-Bot"
+          git config user.email "bot@users.noreply.github.com"
+          git checkout --orphan state_tmp
+          git rm -rf . >/dev/null 2>&1 || true
+          git checkout HEAD@{1} -- creta_state.json creta_auto_trades.csv 2>/dev/null || true
+          git add creta_state.json creta_auto_trades.csv 2>/dev/null || true
+          git diff --cached --quiet || git commit -m "Update CRETA v6 paper state [skip ci]"
+          git push -f origin state_tmp:state || true
