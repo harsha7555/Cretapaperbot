@@ -2,7 +2,7 @@ name: CRETA Bot v6 Paper Trade (INR)
 
 on:
   schedule:
-    - cron: "*/15 * * * *"   # Continuous 14-min burst polling every 15 min
+    - cron: "0 */6 * * *"   # Continuous ~6-hour burst (350 min) every 6 hours
   workflow_dispatch:
     inputs:
       trade_start_ist:
@@ -24,7 +24,7 @@ permissions:
 jobs:
   paper_trade:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 358
     steps:
       - name: Checkout code (main)
         uses: actions/checkout@v4
@@ -45,7 +45,7 @@ jobs:
       - name: Install dependencies
         run: pip install requests feedparser pandas numpy pillow
 
-      - name: Run CRETA v6 Paper Trade (14-min burst, 15s checks)
+      - name: Run CRETA v6 Paper Trade (350-min continuous burst, 15s checks)
         env:
           DRY_RUN: "true"
           IP_BOUND_CONFIRMED: "false"
@@ -55,7 +55,8 @@ jobs:
           TRADE_START_IST: ${{ github.event.inputs.trade_start_ist || vars.TRADE_START_IST || '' }}
           TRADE_END_IST: ${{ github.event.inputs.trade_end_ist || vars.TRADE_END_IST || '' }}
           CRETA_CAPITAL_INR: ${{ github.event.inputs.capital_inr || '100000' }}
-        run: python CRETA_bot.py --burst-minutes 14
+          REJECTION_PNG_COOLDOWN_MIN: "30"
+        run: python CRETA_bot.py --burst-minutes 350
 
       - name: Save state to dedicated state branch (keeps main clean)
         run: |
