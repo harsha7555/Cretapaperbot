@@ -12,8 +12,8 @@ Includes all merged updates & bug fixes:
   9. 4-source RSS news corroboration (2-source rule) + Fear & Greed circuit breaker
  10. Burst-mode polling (`--burst-minutes 350`) for 24/7 chained ~6h public GitHub Actions runs
  11. Dual Telegram alerts: sends to both TELEGRAM_CHAT_ID and TELEGRAM_GROUP_ID
- 12. Sends a PNG session-start card with IST date, time & active window
- 13. Sends a detailed PNG rejection card explaining why any trade/option was skipped
+ 12. Crisp 1080px HD PNG session-start dashboard card (with IST date, time & window)
+ 13. Crisp 1080px HD PNG rejection dashboard card (with INR values & full details)
  14. Supports both IST Date range (YYYY-MM-DD) and Time window (HH:MM) via workflow inputs
 
 Paper Trade (Default Safe Mode):
@@ -42,7 +42,7 @@ import feedparser
 import numpy as np
 import pandas as pd
 import requests
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from coindcx_compliance import validate_coindcx_trade
 
@@ -149,6 +149,48 @@ TELEGRAM_GROUP_ID = os.getenv("TELEGRAM_GROUP_ID", "").strip()
 LIVE_PRICES: dict[str, float] = {}
 
 
+# --- Font Helper & Text Wrapper ---
+def _load_font(size: int, bold: bool = False):
+    """Loads a crisp TrueType font on Ubuntu/Windows, falling back to Pillow default."""
+    candidates = (
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "C:/Windows/Fonts/arialbd.ttf",
+            "C:/Windows/Fonts/segoeuib.ttf",
+        ]
+        if bold
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+            "C:/Windows/Fonts/segoeui.ttf",
+        ]
+    )
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def _wrap_text(text: str, max_chars: int = 70) -> list[str]:
+    words = str(text).split()
+    if not words:
+        return [""]
+    lines, cur = [], words[0]
+    for w in words[1:]:
+        if len(cur) + 1 + len(w) <= max_chars:
+            cur += " " + w
+        else:
+            lines.append(cur)
+            cur = w
+    lines.append(cur)
+    return lines
+
+
 # --- Telegram Notifier (Personal Chat ID + Group ID) ---
 def _get_telegram_recipients() -> list[str]:
     recipients = []
@@ -173,7 +215,7 @@ def send_telegram(message: str):
 
 
 def send_session_start_png(state: dict):
-    """Generates a PNG session-start card with date, time & active schedule and sends it to Telegram."""
+    """Generates a crisp HD 1080px PNG session-start dashboard card and sends it to Telegram."""
     if not TELEGRAM_BOT_TOKEN:
         return
     recipients = _get_telegram_recipients()
@@ -195,30 +237,46 @@ def send_session_start_png(state: dict):
         else "All Hours (24/7)"
     )
 
-    img = Image.new("RGB", (680, 390), color=(15, 23, 42))
+    width, height = 1080, 620
+    img = Image.new("RGB", (width, height), color=(11, 17, 32))
     draw = ImageDraw.Draw(img)
 
-    # Header bar
-    draw.rectangle([0, 0, 680, 72], fill=(16, 185, 129) if DRY_RUN else (239, 68, 68))
-    draw.text((28, 24), f"CRETA v6  |  SESSION STARTED ({mode_label})", fill=(255, 255, 255))
+    accent = (16, 185, 129) if DRY_RUN else (239, 68, 68)
+    draw.rounded_rectangle([32, 28, width - 32, height - 28], radius=24, fill=(18, 26, 44), outline=(45, 58, 86), width=2)
+    draw.rounded_rectangle([32, 28, width - 32, 132], radius=24, fill=accent)
+    draw.rectangle([32, 92, width - 32, 132], fill=accent)
 
-    # Session details
-    lines = [
-        f"Date          :  {date_str}",
-        f"Time          :  {time_str}",
-        f"Date Window   :  {date_win}",
-        f"Time Window   :  {time_win}",
-        f"Open Trades   :  {len(state.get('open_positions', []))}",
-        f"Trades Today  :  {state.get('trades_today', 0)}",
-        f"Capital Used  :  INR {state.get('used_capital_inr', 0.0):,.2f}",
+    f_title = _load_font(34, bold=True)
+    f_badge = _load_font(22, bold=True)
+    f_label = _load_font(22, bold=False)
+    f_val = _load_font(26, bold=True)
+    f_small = _load_font(20, bold=False)
+
+    draw.text((68, 60), "CRETA v6  |  SESSION STARTED", fill=(255, 255, 255), font=f_title)
+    draw.rounded_rectangle([width - 270, 56, width - 64, 106], radius=12, fill=(15, 23, 42))
+    draw.text((width - 246, 67), mode_label, fill=(255, 255, 255), font=f_badge)
+
+    rows = [
+        ("DATE", date_str),
+        ("TIME", time_str),
+        ("DATE WINDOW", date_win),
+        ("TIME WINDOW", time_win),
+        ("OPEN TRADES", str(len(state.get("open_positions", [])))),
+        ("TRADES TODAY", str(state.get("trades_today", 0))),
+        ("CAPITAL USED", f"INR {state.get('used_capital_inr', 0.0):,.2f}"),
     ]
-    y = 102
-    for line in lines:
-        draw.text((32, y), line, fill=(226, 232, 240))
-        y += 38
+    y = 166
+    for i, (label, val) in enumerate(rows):
+        if i % 2 == 0:
+            draw.rounded_rectangle([64, y - 6, width - 64, y + 48], radius=10, fill=(24, 34, 56))
+        draw.text((88, y + 8), label, fill=(148, 163, 184), font=f_label)
+        draw.text((380, y + 5), val, fill=(241, 245, 249), font=f_val)
+        y += 58
+
+    draw.text((68, height - 66), "Automated CoinDCX Options Engine  •  GitHub Actions 24/7", fill=(100, 116, 139), font=f_small)
 
     buf = BytesIO()
-    img.save(buf, format="PNG")
+    img.save(buf, format="PNG", optimize=True)
     png_bytes = buf.getvalue()
     caption = (
         f"✅ *CRETA v6 Session Started* (`{mode_label}`)\n"
@@ -238,23 +296,8 @@ def send_session_start_png(state: dict):
             print(f"[Telegram PNG Error] ({chat_id}) {e}")
 
 
-def _wrap_text(text: str, max_chars: int = 74) -> list[str]:
-    words = str(text).split()
-    if not words:
-        return [""]
-    lines, cur = [], words[0]
-    for w in words[1:]:
-        if len(cur) + 1 + len(w) <= max_chars:
-            cur += " " + w
-        else:
-            lines.append(cur)
-            cur = w
-    lines.append(cur)
-    return lines
-
-
 def send_rejection_png(asset: str, stage: str, reason: str, details: dict):
-    """Generates a detailed PNG card explaining why a trade/option was rejected and sends it to Telegram."""
+    """Generates a crisp HD 1080px dashboard PNG explaining why a trade/option was rejected."""
     key = f"{asset}:{stage}"
     now_ts = time.time()
     last_ts = _LAST_REJECTION_PNG_TS.get(key, 0.0)
@@ -273,37 +316,67 @@ def send_rejection_png(asset: str, stage: str, reason: str, details: dict):
     time_str = now_ist.strftime("%I:%M:%S %p IST")
     mode_label = "PAPER TRADE" if DRY_RUN else "LIVE"
 
-    body_lines = [
-        f"Date & Time   :  {date_str} | {time_str}",
-        f"Asset         :  {asset}",
-        f"Stage         :  {stage}",
-        "Reason        :",
-    ]
-    for rline in _wrap_text(reason, max_chars=74):
-        body_lines.append(f"  {rline}")
-    body_lines.append("-" * 74)
-    for k, v in details.items():
-        body_lines.append(f"{k:<18}:  {v}")
+    f_title = _load_font(34, bold=True)
+    f_badge = _load_font(21, bold=True)
+    f_sec = _load_font(19, bold=True)
+    f_reason = _load_font(23, bold=False)
+    f_label = _load_font(19, bold=False)
+    f_val = _load_font(23, bold=True)
+    f_small = _load_font(18, bold=False)
 
-    width = 720
-    height = max(320, 110 + len(body_lines) * 26 + 32)
-    img = Image.new("RGB", (width, height), color=(15, 23, 42))
+    reason_lines = _wrap_text(reason, max_chars=70)
+    items = list(details.items())
+    grid_rows = math.ceil(len(items) / 2)
+
+    width = 1080
+    reason_box_h = 84 + len(reason_lines) * 32
+    height = 240 + reason_box_h + grid_rows * 94 + 86
+
+    img = Image.new("RGB", (width, height), color=(11, 17, 32))
     draw = ImageDraw.Draw(img)
 
-    # Amber Header bar for rejected trade
-    draw.rectangle([0, 0, width, 70], fill=(217, 119, 6))
-    draw.text((28, 26), f"CRETA v6  |  TRADE REJECTED  [{asset}]  ({mode_label})", fill=(255, 255, 255))
+    # Outer card & Amber header
+    draw.rounded_rectangle([32, 28, width - 32, height - 28], radius=24, fill=(18, 26, 44), outline=(45, 58, 86), width=2)
+    draw.rounded_rectangle([32, 28, width - 32, 134], radius=24, fill=(217, 119, 6))
+    draw.rectangle([32, 92, width - 32, 134], fill=(217, 119, 6))
 
-    y = 92
-    for line in body_lines:
-        color = (252, 211, 77) if line.startswith("Reason") or line.startswith("Stage") else (226, 232, 240)
-        if line.startswith("---"):
-            color = (71, 85, 105)
-        draw.text((28, y), line, fill=color)
-        y += 26
+    draw.text((68, 56), f"CRETA v6  •  TRADE REJECTED [{asset}]", fill=(255, 255, 255), font=f_title)
+    draw.rounded_rectangle([width - 270, 56, width - 64, 106], radius=12, fill=(15, 23, 42))
+    draw.text((width - 246, 68), mode_label, fill=(252, 211, 77), font=f_badge)
+
+    # Meta row (Date/Time + Stage pill)
+    draw.text((68, 160), f"{date_str}  |  {time_str}", fill=(148, 163, 184), font=f_label)
+    stage_w = max(220, len(stage) * 14 + 44)
+    draw.rounded_rectangle([width - 68 - stage_w, 150, width - 68, 194], radius=10, fill=(69, 26, 3), outline=(245, 158, 11), width=1)
+    draw.text((width - 68 - stage_w + 22, 160), stage, fill=(252, 211, 77), font=f_sec)
+
+    # Reason box
+    rx0, ry0, rx1, ry1 = 64, 214, width - 64, 214 + reason_box_h
+    draw.rounded_rectangle([rx0, ry0, rx1, ry1], radius=16, fill=(30, 41, 59), outline=(217, 119, 6), width=2)
+    draw.text((rx0 + 26, ry0 + 20), "REJECTION REASON", fill=(251, 191, 36), font=f_sec)
+    ry = ry0 + 54
+    for rline in reason_lines:
+        draw.text((rx0 + 26, ry), rline, fill=(241, 245, 249), font=f_reason)
+        ry += 32
+
+    # 2-column metric cards
+    gx0 = 64
+    gap = 20
+    col_w = (width - 128 - gap) // 2
+    gy = ry1 + 26
+    for idx, (k, v) in enumerate(items):
+        col = idx % 2
+        row = idx // 2
+        x0 = gx0 + col * (col_w + gap)
+        y0 = gy + row * 94
+        draw.rounded_rectangle([x0, y0, x0 + col_w, y0 + 78], radius=14, fill=(24, 34, 56), outline=(51, 65, 85), width=1)
+        draw.text((x0 + 22, y0 + 14), k.upper(), fill=(148, 163, 184), font=f_label)
+        draw.text((x0 + 22, y0 + 40), str(v), fill=(248, 250, 252), font=f_val)
+
+    draw.text((68, height - 66), "CRETA v6 Risk Engine  •  Live CoinDCX Paper Trade Snapshot", fill=(100, 116, 139), font=f_small)
 
     buf = BytesIO()
-    img.save(buf, format="PNG")
+    img.save(buf, format="PNG", optimize=True)
     png_bytes = buf.getvalue()
     caption = (
         f"⛔ *CRETA v6 Trade Rejected* | `{asset}`\n"
@@ -867,12 +940,10 @@ def is_within_window(start_time_str: str, end_time_str: str, start_date_str: str
     today_date = now.date()
 
     try:
-        if start_date_str:
-            if today_date < datetime.strptime(start_date_str, "%Y-%m-%d").date():
-                return False
-        if end_date_str:
-            if today_date > datetime.strptime(end_date_str, "%Y-%m-%d").date():
-                return False
+        if start_date_str and today_date < datetime.strptime(start_date_str, "%Y-%m-%d").date():
+            return False
+        if end_date_str and today_date > datetime.strptime(end_date_str, "%Y-%m-%d").date():
+            return False
     except Exception:
         pass
 
@@ -917,6 +988,7 @@ def monitor_open_positions(state: dict):
         try:
             entry = float(pos["entry_price"])
             sl_pct = float(pos.get("adaptive_sl_pct", MIN_OPT_SL_PCT))
+            fx = 1.0 if pos.get("quote_currency") == "INR" else USD_INR_RATE
 
             sl_fill = check_hard_sl_status(pos.get("hard_sl_order_id"))
             if sl_fill and sl_fill["filled"]:
@@ -935,7 +1007,7 @@ def monitor_open_positions(state: dict):
                 send_telegram(
                     f"🔴 *CRETA v6 CLOSED BY EXCHANGE HARD SL*\n"
                     f"Contract: `{pos['option_market']}`\n"
-                    f"Exit: `{exit_price}` ({move_pct:+.2f}%) | Est. Net PnL: `₹{est_pnl_inr:,.2f}`\n"
+                    f"Exit: `₹{exit_price * fx:,.2f}` ({move_pct:+.2f}%) | Est. Net PnL: `₹{est_pnl_inr:,.2f}`\n"
                     f"Profit Split → 30% Reinvest: `₹{reinv:,.0f}` | 70% Locked Vault: `₹{locked:,.0f}`"
                 )
                 continue
@@ -975,7 +1047,7 @@ def monitor_open_positions(state: dict):
                 send_telegram(
                     f"{'🟢' if est_pnl_inr > 0 else '🔴'} *CRETA v6 AUTO-CLOSE ({reason})*\n"
                     f"Contract: `{pos['option_market']}` | Source: `OPT_BID`\n"
-                    f"Move: `{move_pct:+.2f}%` | Est. Net PnL: `₹{est_pnl_inr:,.2f}`\n"
+                    f"Exit: `₹{exit_price * fx:,.2f}` | Move: `{move_pct:+.2f}%` | Est. Net PnL: `₹{est_pnl_inr:,.2f}`\n"
                     f"Profit Split → 30% Reinvest: `₹{reinv:,.0f}` | 70% Locked Vault: `₹{locked:,.0f}`\n"
                     f"Order Status: `{res['status']}`"
                 )
@@ -1057,8 +1129,8 @@ def run_cycle():
             c_score = news_scores.get(asset, 0)
 
             base_details = {
-                "Spot Price": f"${spot:,.2f}",
-                "Daily VWAP": f"${vwap:,.2f}",
+                "Spot Price": f"INR {spot * USD_INR_RATE:,.2f}",
+                "Daily VWAP": f"INR {vwap * USD_INR_RATE:,.2f}",
                 "Supertrend 15m/1h": f"{'BULL' if st_15m == 1 else 'BEAR'} / {'BULL' if st_1h == 1 else 'BEAR'}",
                 "ADX (15m)": f"{adx_15m:.2f} (min {ADX_MIN_TREND})",
                 "RSI (15m)": f"{rsi_15m:.2f}",
@@ -1124,7 +1196,7 @@ def run_cycle():
                 "Direction": direction,
                 "Option Contract": opt["market"],
                 "Expiry": f"{opt['expiry_date']} ({opt['hours_to_expiry']}h left)",
-                "Strike": f"${opt['strike_usd']:,.2f}",
+                "Strike": f"INR {opt['strike_usd'] * USD_INR_RATE:,.2f}",
                 "Delta / Theta": f"{greeks['delta']} / -{greeks['theta_daily_pct']}%/d",
             }
             if greeks["abs_delta"] < MIN_OPTION_DELTA:
@@ -1204,6 +1276,7 @@ def run_cycle():
             sl_price = round(fill_price * (1.0 - adaptive_sl_pct / 100.0), 4)
             tp_price = round(fill_price * (1.0 + adaptive_sl_pct * RR_TARGET_MULT / 100.0), 4)
             hard_sl_id = place_exchange_hard_sl(opt["market"], filled_qty, sl_price)
+            fx = 1.0 if opt["quote_currency"] == "INR" else USD_INR_RATE
 
             pos = {
                 "asset": asset,
@@ -1236,12 +1309,12 @@ def run_cycle():
             ])
             send_telegram(
                 f"⚡ *CRETA v6 AUTO-{'PAPER' if DRY_RUN else 'LIVE'} FILLED*\n"
-                f"Contract: `{opt['market']}` ({direction} Option | `{opt['quote_currency']}`)\n"
+                f"Contract: `{opt['market']}` ({direction} Option | `INR`)\n"
                 f"Expiry: `{opt['expiry_date']}` (`{opt['hours_to_expiry']}h` left)\n"
                 f"Greeks Est: Delta `{greeks['delta']}` | Daily Theta `-{greeks['theta_daily_pct']}%`\n"
-                f"Filled Qty: `{filled_qty}` @ `{fill_price}` (Spread `{book['spread_pct']}%` | Depth `{book['ask_depth_qty']}`)\n"
-                f"Adaptive ATR SL: `{adaptive_sl_pct}%` (`{sl_price}`) | Hard SL ID: `{hard_sl_id}`\n"
-                f"Target 1:2: `{tp_price}` | Locked 70% Vault: `₹{wallet['locked_70_inr']:,.0f}`"
+                f"Filled Qty: `{filled_qty}` @ `₹{fill_price * fx:,.2f}` (Spread `{book['spread_pct']}%` | Depth `{book['ask_depth_qty']}`)\n"
+                f"Adaptive ATR SL: `{adaptive_sl_pct}%` (`₹{sl_price * fx:,.2f}`) | Hard SL ID: `{hard_sl_id}`\n"
+                f"Target 1:2: `₹{tp_price * fx:,.2f}` | Locked 70% Vault: `₹{wallet['locked_70_inr']:,.0f}`"
             )
         except Exception as e:
             print(f"[Scan Error] {asset}: {e}")
