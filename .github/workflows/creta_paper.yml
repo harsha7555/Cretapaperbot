@@ -51,7 +51,9 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install requests feedparser pandas numpy pillow
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-dejavu-core
+          pip install requests feedparser pandas numpy pillow
 
       - name: Run CRETA v6 Paper Trade (350-min continuous burst, 15s checks)
         env:
