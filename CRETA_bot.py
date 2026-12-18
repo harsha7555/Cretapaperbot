@@ -10,12 +10,13 @@ Includes all merged updates & bug fixes:
   7. Explicit quote-currency conversion (USDT -> INR via USD_INR_RATE)
   8. Strict expiry parsing (>= 12h left; skips unparseable symbols)
   9. 4-source RSS news corroboration (2-source rule) + Fear & Greed circuit breaker
- 10. Burst-mode polling (`--burst-minutes 14`) for GitHub Actions paper trading
+ 10. Burst-mode polling (`--burst-minutes 350`) for ~6h continuous GitHub Actions runs
  11. Dual Telegram alerts: sends to both TELEGRAM_CHAT_ID and TELEGRAM_GROUP_ID
  12. Sends a PNG session-start card with IST date & time at the start of every session
+ 13. Sends a detailed PNG rejection card explaining why any trade/option was skipped
 
 Paper Trade (Default Safe Mode):
-  DRY_RUN=true python CRETA_bot.py --burst-minutes 14
+  DRY_RUN=true python CRETA_bot.py --burst-minutes 350
 
 Live Execution (ONLY on static-IP AWS Lightsail after IP binding on CoinDCX):
   DRY_RUN=false IP_BOUND_CONFIRMED=true COINDCX_API_KEY=... COINDCX_API_SECRET=... python CRETA_bot.py
@@ -72,6 +73,10 @@ ACTIVE_ORDERS_ENDPOINT = os.getenv("ACTIVE_ORDERS_ENDPOINT", "/exchange/v1/order
 TRADE_START_IST = os.getenv("TRADE_START_IST", "").strip()
 TRADE_END_IST = os.getenv("TRADE_END_IST", "").strip()
 LOOP_INTERVAL_SEC = int(os.getenv("LOOP_INTERVAL_SEC", "15"))
+
+# --- Rejection PNG Cooldown (prevents Telegram spam every 15s) ---
+REJECTION_PNG_COOLDOWN_MIN = int(os.getenv("REJECTION_PNG_COOLDOWN_MIN", "30"))
+_LAST_REJECTION_PNG_TS: dict[str, float] = {}
 
 # --- Options-Enabled Assets ---
 OPTIONS_ASSETS = {
@@ -212,6 +217,91 @@ def send_session_start_png(state: dict):
             )
         except Exception as e:
             print(f"[Telegram PNG Error] ({chat_id}) {e}")
+
+
+def _wrap_text(text: str, max_chars: int = 74) -> list[str]:
+    words = str(text).split()
+    if not words:
+        return [""]
+    lines, cur = [], words[0]
+    for w in words[1:]:
+        if len(cur) + 1 + len(w) <= max_chars:
+            cur += " " + w
+        else:
+            lines.append(cur)
+            cur = w
+    lines.append(cur)
+    return lines
+
+
+def send_rejection_png(asset: str, stage: str, reason: str, details: dict):
+    """Generates a detailed PNG card explaining why a trade/option was rejected and sends it to Telegram."""
+    key = f"{asset}:{stage}"
+    now_ts = time.time()
+    last_ts = _LAST_REJECTION_PNG_TS.get(key, 0.0)
+    if (now_ts - last_ts) < REJECTION_PNG_COOLDOWN_MIN * 60:
+        return
+    _LAST_REJECTION_PNG_TS[key] = now_ts
+
+    if not TELEGRAM_BOT_TOKEN:
+        return
+    recipients = _get_telegram_recipients()
+    if not recipients:
+        return
+
+    now_ist = datetime.now(IST)
+    date_str = now_ist.strftime("%d %b %Y")
+    time_str = now_ist.strftime("%I:%M:%S %p IST")
+    mode_label = "PAPER TRADE" if DRY_RUN else "LIVE"
+
+    body_lines = [
+        f"Date & Time   :  {date_str} | {time_str}",
+        f"Asset         :  {asset}",
+        f"Stage         :  {stage}",
+        "Reason        :",
+    ]
+    for rline in _wrap_text(reason, max_chars=74):
+        body_lines.append(f"  {rline}")
+    body_lines.append("-" * 74)
+    for k, v in details.items():
+        body_lines.append(f"{k:<18}:  {v}")
+
+    width = 720
+    height = max(320, 110 + len(body_lines) * 26 + 32)
+    img = Image.new("RGB", (width, height), color=(15, 23, 42))
+    draw = ImageDraw.Draw(img)
+
+    # Amber/Red Header bar for rejected trade
+    draw.rectangle([0, 0, width, 70], fill=(217, 119, 6))
+    draw.text((28, 26), f"CRETA v6  |  TRADE REJECTED  [{asset}]  ({mode_label})", fill=(255, 255, 255))
+
+    y = 92
+    for line in body_lines:
+        color = (252, 211, 77) if line.startswith("Reason") or line.startswith("Stage") else (226, 232, 240)
+        if line.startswith("---"):
+            color = (71, 85, 105)
+        draw.text((28, y), line, fill=color)
+        y += 26
+
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+    caption = (
+        f"⛔ *CRETA v6 Trade Rejected* | `{asset}`\n"
+        f"Stage: `{stage}`\n"
+        f"📅 {date_str} | 🕒 {time_str}"
+    )
+
+    for chat_id in recipients:
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto",
+                data={"chat_id": chat_id, "caption": caption, "parse_mode": "Markdown"},
+                files={"photo": (f"rejected_{asset}.png", png_bytes, "image/png")},
+                timeout=15,
+            )
+        except Exception as e:
+            print(f"[Telegram Reject PNG Error] ({chat_id}) {e}")
 
 
 # --- Optional WebSocket Listener (CoinDCX Socket.IO v2.4.0 compatible) ---
@@ -880,11 +970,31 @@ def run_cycle():
 
     wallet = fetch_live_wallet_inr(state)
     if wallet["remaining_inr"] < 100.0:
+        send_rejection_png(
+            "ALL", "CAPITAL_LIMIT",
+            f"Remaining usable capital INR {wallet['remaining_inr']:.2f} is below minimum INR 100.00.",
+            {
+                "Total Usable": f"INR {wallet['total_usable_inr']:,.2f}",
+                "Used Capital": f"INR {state['used_capital_inr']:,.2f}",
+                "Locked 70%": f"INR {wallet['locked_70_inr']:,.2f}",
+                "Open Trades": len(state["open_positions"]),
+            },
+        )
         return
 
     news_scores, fng_val = scan_live_news_and_fng()
     if fng_val <= FNG_EXTREME_LOW or fng_val >= FNG_EXTREME_HIGH:
-        print(f"[Circuit Breaker] Extreme F&G ({fng_val}). Skipping new entries.")
+        reason = f"Extreme Fear & Greed Index ({fng_val}) breached limits ({FNG_EXTREME_LOW}..{FNG_EXTREME_HIGH})."
+        print(f"[Circuit Breaker] {reason} Skipping new entries.")
+        send_rejection_png(
+            "ALL", "CIRCUIT_BREAKER", reason,
+            {
+                "F&G Index": fng_val,
+                "Allowed Range": f"{FNG_EXTREME_LOW + 1} - {FNG_EXTREME_HIGH - 1}",
+                "Trades Today": state["trades_today"],
+                "Open Trades": len(state["open_positions"]),
+            },
+        )
         return
 
     per_slot = wallet["total_usable_inr"] / MAX_ACTIVE_COINS
@@ -911,25 +1021,64 @@ def run_cycle():
             spot = float(df_15m["close"].iloc[-1])
             atr_pct = float((calc_atr(df_15m).iloc[-1] / spot) * 100.0)
 
-            if atr_pct > MAX_ENTRY_ATR_PCT:
-                print(f"[IV Crush Guard] {asset} 15m ATR {atr_pct:.2f}% > max {MAX_ENTRY_ATR_PCT}%. Skipping.")
-                continue
-
-            adaptive_sl_pct = round(max(MIN_OPT_SL_PCT, min(MAX_OPT_SL_PCT, atr_pct * 2.5)), 2)
             avg_vol = float(df_15m["volume"].iloc[-21:-1].mean())
             vol_x = float(df_15m["volume"].iloc[-1] / avg_vol) if avg_vol > 0 else 1.0
             c_score = news_scores.get(asset, 0)
+
+            base_details = {
+                "Spot Price": f"${spot:,.2f}",
+                "Daily VWAP": f"${vwap:,.2f}",
+                "Supertrend 15m/1h": f"{'BULL' if st_15m == 1 else 'BEAR'} / {'BULL' if st_1h == 1 else 'BEAR'}",
+                "ADX (15m)": f"{adx_15m:.2f} (min {ADX_MIN_TREND})",
+                "RSI (15m)": f"{rsi_15m:.2f}",
+                "Volume Spike": f"{vol_x:.2f}x (min {VOLUME_SPIKE_MULT}x)",
+                "ATR (15m)": f"{atr_pct:.2f}% (max {MAX_ENTRY_ATR_PCT}%)",
+                "News Score": c_score,
+                "F&G Index": fng_val,
+            }
+
+            if atr_pct > MAX_ENTRY_ATR_PCT:
+                reason = f"15m ATR {atr_pct:.2f}% exceeds IV-crush guard max {MAX_ENTRY_ATR_PCT}%."
+                print(f"[IV Crush Guard] {asset} {reason}")
+                send_rejection_png(asset, "IV_CRUSH_GUARD", reason, base_details)
+                continue
+
+            adaptive_sl_pct = round(max(MIN_OPT_SL_PCT, min(MAX_OPT_SL_PCT, atr_pct * 2.5)), 2)
 
             direction = None
             if st_15m == 1 and st_1h == 1 and spot > vwap and adx_15m >= ADX_MIN_TREND and vol_x >= VOLUME_SPIKE_MULT and 50 <= rsi_15m <= 72 and c_score > -2:
                 direction = "CALL"
             elif st_15m == -1 and st_1h == -1 and spot < vwap and adx_15m >= ADX_MIN_TREND and vol_x >= VOLUME_SPIKE_MULT and 28 <= rsi_15m <= 50 and c_score < 2:
                 direction = "PUT"
+
             if not direction:
+                failed = []
+                if st_15m != st_1h:
+                    failed.append(f"ST 15m ({st_15m}) != ST 1h ({st_1h})")
+                if adx_15m < ADX_MIN_TREND:
+                    failed.append(f"ADX {adx_15m:.1f} < {ADX_MIN_TREND}")
+                if vol_x < VOLUME_SPIKE_MULT:
+                    failed.append(f"Vol {vol_x:.2f}x < {VOLUME_SPIKE_MULT}x")
+                if st_15m == 1 and spot <= vwap:
+                    failed.append("Spot <= VWAP (for CALL)")
+                if st_15m == -1 and spot >= vwap:
+                    failed.append("Spot >= VWAP (for PUT)")
+                if st_15m == 1 and not (50 <= rsi_15m <= 72):
+                    failed.append(f"RSI {rsi_15m:.1f} outside 50-72")
+                if st_15m == -1 and not (28 <= rsi_15m <= 50):
+                    failed.append(f"RSI {rsi_15m:.1f} outside 28-50")
+                if st_15m == 1 and c_score <= -2:
+                    failed.append(f"News score {c_score} <= -2")
+                if st_15m == -1 and c_score >= 2:
+                    failed.append(f"News score {c_score} >= 2")
+                reason = "Strategy filters not aligned: " + (", ".join(failed) if failed else "mixed conditions.")
+                send_rejection_png(asset, "STRATEGY_FILTER", reason, base_details)
                 continue
 
             opt = find_best_live_option(asset, direction, spot)
             if not opt:
+                reason = f"No active CoinDCX {asset} {direction} option with >= {MIN_HOURS_TO_EXPIRY}h to expiry."
+                send_rejection_png(asset, "NO_VALID_OPTION", reason, {**base_details, "Direction": direction})
                 continue
 
             # Delta & Theta check (reject far-OTM / weak-delta contracts)
@@ -940,23 +1089,40 @@ def run_cycle():
                 vol_pct=max(atr_pct * 8.0, 35.0),
                 direction=direction,
             )
+            opt_details = {
+                **base_details,
+                "Direction": direction,
+                "Option Contract": opt["market"],
+                "Expiry": f"{opt['expiry_date']} ({opt['hours_to_expiry']}h left)",
+                "Strike": f"${opt['strike_usd']:,.2f}",
+                "Delta / Theta": f"{greeks['delta']} / -{greeks['theta_daily_pct']}%/d",
+            }
             if greeks["abs_delta"] < MIN_OPTION_DELTA:
-                print(f"[Greeks Guard] {opt['market']} |Delta|={greeks['abs_delta']} < {MIN_OPTION_DELTA}. Skipping.")
+                reason = f"|Delta|={greeks['abs_delta']} is below minimum {MIN_OPTION_DELTA} (too far OTM)."
+                print(f"[Greeks Guard] {opt['market']} {reason}")
+                send_rejection_png(asset, "GREEKS_GUARD", reason, opt_details)
                 continue
 
             book_pre = check_orderbook_depth(opt["pair"], required_qty=0.0, max_spread_pct=MAX_SPREAD_PCT)
             if not book_pre:
+                reason = f"Order book empty or bid-ask spread > {MAX_SPREAD_PCT}% for {opt['market']}."
+                send_rejection_png(asset, "SPREAD_GUARD", reason, opt_details)
                 continue
+
             limit_price = book_pre["best_ask"]
             unit_price_inr = limit_price if opt["quote_currency"] == "INR" else (limit_price * USD_INR_RATE)
 
             alloc_inr = min(wallet["remaining_inr"], per_slot, risk_inr / (adaptive_sl_pct / 100.0))
             qty = calc_risk_qty(alloc_inr, unit_price_inr, opt["min_qty"], opt["max_qty"], opt["step"])
             if qty <= 0:
+                reason = f"Calculated qty=0 (alloc INR {alloc_inr:,.0f} < min lot {opt['min_qty']} @ INR {unit_price_inr:,.2f})."
+                send_rejection_png(asset, "QTY_SIZING", reason, opt_details)
                 continue
 
             book = check_orderbook_depth(opt["pair"], required_qty=qty, max_spread_pct=MAX_SPREAD_PCT)
             if not book:
+                reason = f"Insufficient resting ask depth or spread > {MAX_SPREAD_PCT}% for qty {qty}."
+                send_rejection_png(asset, "DEPTH_GUARD", reason, {**opt_details, "Required Qty": qty})
                 continue
 
             spot_inr = spot * USD_INR_RATE
@@ -977,15 +1143,22 @@ def run_cycle():
                 ip_bound_confirmed=IP_BOUND_CONFIRMED,
             )
             if not ok:
+                send_rejection_png(asset, "COMPLIANCE_GUARD", f"Compliance check failed: {msg_c}", opt_details)
                 continue
 
             expected_net = alloc_inr * (adaptive_sl_pct * RR_TARGET_MULT / 100.0) - fee_info["upfront_fee_inr"]
             if expected_net < MIN_NET_PROFIT_INR or (fee_info["upfront_fee_inr"] > 0 and expected_net < fee_info["upfront_fee_inr"] * MIN_REWARD_TO_FEE_MULT):
+                reason = (
+                    f"Expected net INR {expected_net:,.2f} below min INR {MIN_NET_PROFIT_INR:,.0f} "
+                    f"or {MIN_REWARD_TO_FEE_MULT}x fee (INR {fee_info['upfront_fee_inr']:,.2f})."
+                )
+                send_rejection_png(asset, "PROFIT_FEE_GUARD", reason, opt_details)
                 continue
 
             time.sleep(5)
             fresh = fetch_df(cfg["spot_pair"], "15m", limit=120)
             if int(calc_supertrend(fresh).iloc[-1]) != (1 if direction == "CALL" else -1):
+                send_rejection_png(asset, "RECONFIRM_FAILED", "Supertrend flipped during 5s re-confirmation wait.", opt_details)
                 continue
 
             order_res = place_limit_order_and_verify(
@@ -993,6 +1166,7 @@ def run_cycle():
                 ask_depth_qty=book["ask_depth_qty"], spread_pct=book["spread_pct"],
             )
             if not order_res["filled"] or order_res["filled_qty"] <= 0:
+                send_rejection_png(asset, "ORDER_NOT_FILLED", f"Limit order ended with status: {order_res['status']}", opt_details)
                 continue
 
             filled_qty = order_res["filled_qty"]
@@ -1052,7 +1226,7 @@ if __name__ == "__main__":
 
     if "--burst-minutes" in sys.argv:
         idx = sys.argv.index("--burst-minutes")
-        mins = int(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) else 14
+        mins = int(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) else 350
         end_ts = time.time() + mins * 60
         while time.time() < end_ts:
             run_cycle()
