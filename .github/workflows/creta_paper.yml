@@ -59,11 +59,14 @@ jobs:
 
       - name: Save state to dedicated state branch (keeps main clean)
         run: |
+          mkdir -p /tmp/creta_state
+          cp -f creta_state.json creta_auto_trades.csv /tmp/creta_state/ 2>/dev/null || true
           git config user.name "CRETA-Bot"
           git config user.email "bot@users.noreply.github.com"
           git checkout --orphan state_tmp
           git rm -rf . >/dev/null 2>&1 || true
-          git checkout HEAD@{1} -- creta_state.json creta_auto_trades.csv 2>/dev/null || true
-          git add creta_state.json creta_auto_trades.csv 2>/dev/null || true
-          git diff --cached --quiet || git commit -m "Update CRETA v6 paper state [skip ci]"
-          git push -f origin state_tmp:state || true
+          cp -f /tmp/creta_state/* . 2>/dev/null || true
+          if [ -f creta_state.json ] || [ -f creta_auto_trades.csv ]; then
+            git add creta_state.json creta_auto_trades.csv 2>/dev/null || true
+            git diff --cached --quiet || (git commit -m "Update CRETA v6 paper state [skip ci]" && git push -f origin state_tmp:state)
+          fi
