@@ -10,10 +10,11 @@ Includes all merged updates & bug fixes:
   7. Explicit quote-currency conversion (USDT -> INR via USD_INR_RATE)
   8. Strict expiry parsing (>= 12h left; skips unparseable symbols)
   9. 4-source RSS news corroboration (2-source rule) + Fear & Greed circuit breaker
- 10. Burst-mode polling (`--burst-minutes 350`) for ~6h continuous GitHub Actions runs
+ 10. Burst-mode polling (`--burst-minutes 350`) for 24/7 chained ~6h public GitHub Actions runs
  11. Dual Telegram alerts: sends to both TELEGRAM_CHAT_ID and TELEGRAM_GROUP_ID
- 12. Sends a PNG session-start card with IST date & time at the start of every session
+ 12. Sends a PNG session-start card with IST date, time & active window
  13. Sends a detailed PNG rejection card explaining why any trade/option was skipped
+ 14. Supports both IST Date range (YYYY-MM-DD) and Time window (HH:MM) via workflow inputs
 
 Paper Trade (Default Safe Mode):
   DRY_RUN=true python CRETA_bot.py --burst-minutes 350
@@ -69,9 +70,11 @@ ORDER_STATUS_ENDPOINT = os.getenv("OPTIONS_STATUS_ENDPOINT", "/exchange/v1/order
 ORDER_CANCEL_ENDPOINT = os.getenv("OPTIONS_CANCEL_ENDPOINT", "/exchange/v1/orders/cancel")
 ACTIVE_ORDERS_ENDPOINT = os.getenv("ACTIVE_ORDERS_ENDPOINT", "/exchange/v1/orders/active_orders")
 
-# --- Daily Custom Trading Window (IST HH:MM; leave blank for 24/7) ---
-TRADE_START_IST = os.getenv("TRADE_START_IST", "").strip()
-TRADE_END_IST = os.getenv("TRADE_END_IST", "").strip()
+# --- Custom Trading Date & Time Window (IST; leave blank for 24/7) ---
+TRADE_START_DATE_IST = os.getenv("TRADE_START_DATE_IST", "").strip()  # YYYY-MM-DD
+TRADE_END_DATE_IST = os.getenv("TRADE_END_DATE_IST", "").strip()      # YYYY-MM-DD
+TRADE_START_IST = os.getenv("TRADE_START_IST", "").strip()            # HH:MM
+TRADE_END_IST = os.getenv("TRADE_END_IST", "").strip()                # HH:MM
 LOOP_INTERVAL_SEC = int(os.getenv("LOOP_INTERVAL_SEC", "15"))
 
 # --- Rejection PNG Cooldown (prevents Telegram spam every 15s) ---
@@ -170,7 +173,7 @@ def send_telegram(message: str):
 
 
 def send_session_start_png(state: dict):
-    """Generates a PNG session-start card with date & time and sends it to Telegram."""
+    """Generates a PNG session-start card with date, time & active schedule and sends it to Telegram."""
     if not TELEGRAM_BOT_TOKEN:
         return
     recipients = _get_telegram_recipients()
@@ -181,8 +184,18 @@ def send_session_start_png(state: dict):
     mode_label = "PAPER TRADE" if DRY_RUN else "LIVE"
     date_str = now_ist.strftime("%d %b %Y")
     time_str = now_ist.strftime("%I:%M:%S %p IST")
+    date_win = (
+        f"{TRADE_START_DATE_IST or 'Any'} to {TRADE_END_DATE_IST or 'Any'}"
+        if (TRADE_START_DATE_IST or TRADE_END_DATE_IST)
+        else "All Dates (24/7)"
+    )
+    time_win = (
+        f"{TRADE_START_IST} - {TRADE_END_IST} IST"
+        if (TRADE_START_IST and TRADE_END_IST)
+        else "All Hours (24/7)"
+    )
 
-    img = Image.new("RGB", (680, 320), color=(15, 23, 42))
+    img = Image.new("RGB", (680, 390), color=(15, 23, 42))
     draw = ImageDraw.Draw(img)
 
     # Header bar
@@ -193,11 +206,13 @@ def send_session_start_png(state: dict):
     lines = [
         f"Date          :  {date_str}",
         f"Time          :  {time_str}",
+        f"Date Window   :  {date_win}",
+        f"Time Window   :  {time_win}",
         f"Open Trades   :  {len(state.get('open_positions', []))}",
         f"Trades Today  :  {state.get('trades_today', 0)}",
         f"Capital Used  :  INR {state.get('used_capital_inr', 0.0):,.2f}",
     ]
-    y = 105
+    y = 102
     for line in lines:
         draw.text((32, y), line, fill=(226, 232, 240))
         y += 38
@@ -205,7 +220,11 @@ def send_session_start_png(state: dict):
     buf = BytesIO()
     img.save(buf, format="PNG")
     png_bytes = buf.getvalue()
-    caption = f"✅ *CRETA v6 Session Started* (`{mode_label}`)\n📅 {date_str} | 🕒 {time_str}"
+    caption = (
+        f"✅ *CRETA v6 Session Started* (`{mode_label}`)\n"
+        f"📅 {date_str} | 🕒 {time_str}\n"
+        f"🗓 Window: `{date_win}` | `{time_win}`"
+    )
 
     for chat_id in recipients:
         try:
@@ -271,7 +290,7 @@ def send_rejection_png(asset: str, stage: str, reason: str, details: dict):
     img = Image.new("RGB", (width, height), color=(15, 23, 42))
     draw = ImageDraw.Draw(img)
 
-    # Amber/Red Header bar for rejected trade
+    # Amber Header bar for rejected trade
     draw.rectangle([0, 0, width, 70], fill=(217, 119, 6))
     draw.text((28, 26), f"CRETA v6  |  TRADE REJECTED  [{asset}]  ({mode_label})", fill=(255, 255, 255))
 
@@ -843,13 +862,25 @@ def scan_live_news_and_fng() -> tuple[dict, int]:
     return coin_scores, fng_val
 
 
-def is_within_window(start_str: str, end_str: str) -> bool:
-    if not start_str or not end_str:
+def is_within_window(start_time_str: str, end_time_str: str, start_date_str: str = "", end_date_str: str = "") -> bool:
+    now = datetime.now(IST)
+    today_date = now.date()
+
+    try:
+        if start_date_str:
+            if today_date < datetime.strptime(start_date_str, "%Y-%m-%d").date():
+                return False
+        if end_date_str:
+            if today_date > datetime.strptime(end_date_str, "%Y-%m-%d").date():
+                return False
+    except Exception:
+        pass
+
+    if not start_time_str or not end_time_str:
         return True
     try:
-        sh, sm = map(int, start_str.split(":"))
-        eh, em = map(int, end_str.split(":"))
-        now = datetime.now(IST)
+        sh, sm = map(int, start_time_str.split(":"))
+        eh, em = map(int, end_time_str.split(":"))
         cm, s_min, e_min = now.hour * 60 + now.minute, sh * 60 + sm, eh * 60 + em
         return (s_min <= cm <= e_min) if s_min <= e_min else (cm >= s_min or cm <= e_min)
     except Exception:
@@ -963,7 +994,7 @@ def run_cycle():
     state = load_state()
     monitor_open_positions(state)
 
-    if not is_within_window(TRADE_START_IST, TRADE_END_IST):
+    if not is_within_window(TRADE_START_IST, TRADE_END_IST, TRADE_START_DATE_IST, TRADE_END_DATE_IST):
         return
     if state["trades_today"] >= MAX_DAILY_TRADES or len(state["open_positions"]) >= MAX_ACTIVE_COINS:
         return
@@ -1081,7 +1112,6 @@ def run_cycle():
                 send_rejection_png(asset, "NO_VALID_OPTION", reason, {**base_details, "Direction": direction})
                 continue
 
-            # Delta & Theta check (reject far-OTM / weak-delta contracts)
             greeks = estimate_option_greeks(
                 spot=spot,
                 strike=opt["strike_usd"],
@@ -1218,7 +1248,11 @@ def run_cycle():
 
 
 if __name__ == "__main__":
-    print(f"Starting CRETA bot v6 | DRY_RUN={DRY_RUN} | IP_BOUND_CONFIRMED={IP_BOUND_CONFIRMED}")
+    print(
+        f"Starting CRETA bot v6 | DRY_RUN={DRY_RUN} | IP_BOUND_CONFIRMED={IP_BOUND_CONFIRMED} | "
+        f"Dates={TRADE_START_DATE_IST or 'ALL'}..{TRADE_END_DATE_IST or 'ALL'} | "
+        f"Hours={TRADE_START_IST or '00:00'}..{TRADE_END_IST or '23:59'} IST"
+    )
     start_ws_listener()
     state_init = load_state()
     auto_reconcile_positions(state_init)
