@@ -43,7 +43,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install requests feedparser pandas numpy
+        run: pip install requests feedparser pandas numpy pillow
 
       - name: Run CRETA v6 Paper Trade (14-min burst, 15s checks)
         env:
