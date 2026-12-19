@@ -6,19 +6,19 @@ on:
   workflow_dispatch:
     inputs:
       trade_start_date_ist:
-        description: "Trade window START DATE in IST (YYYY-MM-DD, e.g. 2026-12-19; blank = all dates)"
+        description: "Trade window START DATE in IST (YYYY-MM-DD; blank = all dates)"
         default: ""
         required: false
       trade_end_date_ist:
-        description: "Trade window END DATE in IST (YYYY-MM-DD, e.g. 2026-12-25; blank = all dates)"
+        description: "Trade window END DATE in IST (YYYY-MM-DD; blank = all dates)"
         default: ""
         required: false
       trade_start_ist:
-        description: "Trade window START TIME in IST (HH:MM, e.g. 09:30; blank = 24/7)"
+        description: "Trade window START TIME in IST (HH:MM; blank = 24/7)"
         default: ""
         required: false
       trade_end_ist:
-        description: "Trade window END TIME in IST (HH:MM, e.g. 23:30; blank = 24/7)"
+        description: "Trade window END TIME in IST (HH:MM; blank = 24/7)"
         default: ""
         required: false
       capital_inr:
@@ -44,6 +44,14 @@ on:
       min_option_delta:
         description: "Minimum |Delta| for option selection (paper testing)"
         default: "0.35"
+        required: false
+      market_details_endpoint:
+        description: "CoinDCX market details endpoint (/exchange/v1/markets_details or /exchange/v1/market_details)"
+        default: "/exchange/v1/markets_details"
+        required: false
+      options_order_endpoint:
+        description: "CoinDCX order create endpoint"
+        default: "/exchange/v1/orders/create"
         required: false
 
 permissions:
@@ -75,6 +83,11 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq fonts-dejavu-core
           pip install requests feedparser pandas numpy pillow
 
+      - name: Syntax check Python files
+        run: |
+          python -m py_compile CRETA_bot.py
+          python -m py_compile coindcx_compliance.py || echo "::warning::coindcx_compliance.py has a syntax error; CRETA_bot.py will use its fallback guard."
+
       - name: Run CRETA v6 Paper Trade (BTC/ETH/SOL, 350-min burst, 3m/5m/15m/1h)
         env:
           DRY_RUN: "true"
@@ -92,6 +105,8 @@ jobs:
           VOLUME_SPIKE_MULT: ${{ github.event.inputs.volume_spike_mult || vars.VOLUME_SPIKE_MULT || '0.05' }}
           MAX_SPREAD_PCT: ${{ github.event.inputs.max_spread_pct || vars.MAX_SPREAD_PCT || '1.5' }}
           MIN_OPTION_DELTA: ${{ github.event.inputs.min_option_delta || vars.MIN_OPTION_DELTA || '0.35' }}
+          MARKET_DETAILS_ENDPOINT: ${{ github.event.inputs.market_details_endpoint || vars.MARKET_DETAILS_ENDPOINT || '/exchange/v1/markets_details' }}
+          OPTIONS_ORDER_ENDPOINT: ${{ github.event.inputs.options_order_endpoint || vars.OPTIONS_ORDER_ENDPOINT || '/exchange/v1/orders/create' }}
           REJECTION_PNG_COOLDOWN_MIN: "30"
         run: python CRETA_bot.py --burst-minutes 350
 
