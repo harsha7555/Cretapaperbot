@@ -8,13 +8,13 @@ Includes all merged updates & bug fixes:
   5. Option-bid-only SL/TP monitoring (no spot vs. option price mixing)
   6. Exchange-side hard SL checked first before closing (prevents double-close race)
   7. Explicit quote-currency conversion (USDT -> INR via USD_INR_RATE)
-  8. Strict expiry parsing (>= 12h left; skips unparseable symbols)
+  8. Strict expiry parsing (>= MIN_HOURS_TO_EXPIRY; DRY_RUN fallback for testing)
   9. 4-source RSS news corroboration (2-source rule) + Fear & Greed circuit breaker
  10. Burst-mode polling (`--burst-minutes 350`) for 24/7 chained ~6h public GitHub Actions runs
  11. Dual Telegram alerts: sends to both TELEGRAM_CHAT_ID and TELEGRAM_GROUP_ID
  12. Crisp 1080px HD PNG session-start dashboard card (with IST date, time & window)
- 13. Crisp 1080px HD PNG rejection dashboard card (with INR values & full details)
- 14. Supports both IST Date range (YYYY-MM-DD) and Time window (HH:MM) via workflow inputs
+ 13. Crisp 1080px HD PNG rejection dashboard card (with INR values & 3m/5m/15m/1h context)
+ 14. Multi-timeframe candles: 3m (with 1m-resample fallback), 5m, 15m, and 1h
 
 Paper Trade (Default Safe Mode):
   DRY_RUN=true python CRETA_bot.py --burst-minutes 350
@@ -96,8 +96,8 @@ RESERVE_PCT = 0.20                  # Keep 20% untouched in reserve
 MAX_ACTIVE_COINS = 2                # Max simultaneous open option trades
 PROFIT_REINVEST_PCT = 0.30          # 30% of realized profit reused; 70% locked
 MAX_RISK_PER_TRADE_PCT = float(os.getenv("MAX_RISK_PER_TRADE_PCT", "2.0"))
-MIN_HOURS_TO_EXPIRY = 12.0          # Stricter Theta-decay buffer (>= 12h left)
-MIN_OPTION_DELTA = 0.35             # Reject low-delta far-OTM options
+MIN_HOURS_TO_EXPIRY = float(os.getenv("MIN_HOURS_TO_EXPIRY", "4.0"))
+MIN_OPTION_DELTA = float(os.getenv("MIN_OPTION_DELTA", "0.35"))
 MAX_SPREAD_PCT = float(os.getenv("MAX_SPREAD_PCT", "1.5"))
 MAX_ENTRY_ATR_PCT = 3.5             # Skip extreme IV-crush spike entries
 ORDER_FILL_TIMEOUT_SEC = 30
@@ -111,9 +111,9 @@ RR_TARGET_MULT = 2.0                # 1:2 Risk-to-Reward target
 SUPERTREND_PERIOD = 10
 SUPERTREND_MULT = 3.0
 ADX_PERIOD = 14
-ADX_MIN_TREND = float(os.getenv("ADX_MIN_TREND", "20"))
+ADX_MIN_TREND = float(os.getenv("ADX_MIN_TREND", "15.0"))
 RSI_PERIOD = 14
-VOLUME_SPIKE_MULT = 1.5
+VOLUME_SPIKE_MULT = float(os.getenv("VOLUME_SPIKE_MULT", "0.05"))
 ATR_PERIOD = 14
 MAX_DAILY_TRADES = 5
 COOLDOWN_MINUTES = 60
@@ -273,7 +273,7 @@ def send_session_start_png(state: dict):
         draw.text((380, y + 5), val, fill=(241, 245, 249), font=f_val)
         y += 58
 
-    draw.text((68, height - 66), "Automated CoinDCX Options Engine  •  GitHub Actions 24/7", fill=(100, 116, 139), font=f_small)
+    draw.text((68, height - 66), "3m / 5m / 15m / 1h Engine  •  GitHub Actions 24/7", fill=(100, 116, 139), font=f_small)
 
     buf = BytesIO()
     img.save(buf, format="PNG", optimize=True)
@@ -335,7 +335,6 @@ def send_rejection_png(asset: str, stage: str, reason: str, details: dict):
     img = Image.new("RGB", (width, height), color=(11, 17, 32))
     draw = ImageDraw.Draw(img)
 
-    # Outer card & Amber header
     draw.rounded_rectangle([32, 28, width - 32, height - 28], radius=24, fill=(18, 26, 44), outline=(45, 58, 86), width=2)
     draw.rounded_rectangle([32, 28, width - 32, 134], radius=24, fill=(217, 119, 6))
     draw.rectangle([32, 92, width - 32, 134], fill=(217, 119, 6))
@@ -344,13 +343,11 @@ def send_rejection_png(asset: str, stage: str, reason: str, details: dict):
     draw.rounded_rectangle([width - 270, 56, width - 64, 106], radius=12, fill=(15, 23, 42))
     draw.text((width - 246, 68), mode_label, fill=(252, 211, 77), font=f_badge)
 
-    # Meta row (Date/Time + Stage pill)
     draw.text((68, 160), f"{date_str}  |  {time_str}", fill=(148, 163, 184), font=f_label)
     stage_w = max(220, len(stage) * 14 + 44)
     draw.rounded_rectangle([width - 68 - stage_w, 150, width - 68, 194], radius=10, fill=(69, 26, 3), outline=(245, 158, 11), width=1)
     draw.text((width - 68 - stage_w + 22, 160), stage, fill=(252, 211, 77), font=f_sec)
 
-    # Reason box
     rx0, ry0, rx1, ry1 = 64, 214, width - 64, 214 + reason_box_h
     draw.rounded_rectangle([rx0, ry0, rx1, ry1], radius=16, fill=(30, 41, 59), outline=(217, 119, 6), width=2)
     draw.text((rx0 + 26, ry0 + 20), "REJECTION REASON", fill=(251, 191, 36), font=f_sec)
@@ -359,7 +356,6 @@ def send_rejection_png(asset: str, stage: str, reason: str, details: dict):
         draw.text((rx0 + 26, ry), rline, fill=(241, 245, 249), font=f_reason)
         ry += 32
 
-    # 2-column metric cards
     gx0 = 64
     gap = 20
     col_w = (width - 128 - gap) // 2
@@ -826,10 +822,37 @@ def find_best_live_option(asset: str, direction: str, spot_usd: float) -> dict |
             "is_daily_expiry": is_daily,
         })
 
-    if not candidates:
-        return None
-    candidates.sort(key=lambda x: x["hours_to_expiry"])
-    return candidates[0]
+    if candidates:
+        candidates.sort(key=lambda x: x["hours_to_expiry"])
+        return candidates[0]
+
+    # Paper-mode fallback so paper testing isn't permanently blocked by expiry filters
+    if DRY_RUN:
+        for m in markets:
+            if m.get("status") != "Active":
+                continue
+            sym = str(m.get("coindcx_name", "")).upper()
+            if not sym.startswith(asset):
+                continue
+            is_call = ("-C" in sym) or sym.endswith("CE") or ("_C" in sym)
+            is_put = ("-P" in sym) or sym.endswith("PE") or ("_P" in sym)
+            if (direction == "CALL" and is_call) or (direction == "PUT" and is_put):
+                expiry_dt = parse_expiry_from_symbol(sym)
+                hours_left = max(1.0, (expiry_dt - now_utc).total_seconds() / 3600.0) if expiry_dt else 24.0
+                return {
+                    "market": m.get("coindcx_name"),
+                    "pair": m.get("pair"),
+                    "quote_currency": str(m.get("base_currency_short_name", "USDT")).upper(),
+                    "strike_usd": parse_strike_from_symbol(sym, spot_usd),
+                    "min_qty": float(m.get("min_quantity", 0.01)),
+                    "max_qty": float(m.get("max_quantity", 1000.0)),
+                    "step": float(m.get("step", 0.01)),
+                    "expiry_date": expiry_dt.strftime("%Y-%m-%d") if expiry_dt else "PAPER-EXP",
+                    "hours_to_expiry": round(hours_left, 1),
+                    "is_daily_expiry": hours_left <= 30.0,
+                }
+
+    return None
 
 
 # --- Indicators & Candles ---
@@ -846,6 +869,29 @@ def fetch_df(pair: str, interval: str, limit: int = 120) -> pd.DataFrame:
         df[col] = df[col].astype(float)
     df["dt"] = pd.to_datetime(df["time"], unit="ms", utc=True)
     return df
+
+
+def fetch_df_safe(pair: str, interval: str, limit: int = 120) -> pd.DataFrame:
+    """Fetches candles; if CoinDCX rejects 3m directly, resamples 1m candles into 3m bars."""
+    try:
+        return fetch_df(pair, interval, limit=limit)
+    except Exception:
+        if interval != "3m":
+            raise
+        df_1m = fetch_df(pair, "1m", limit=min(limit * 3 + 30, 1000))
+        df_1m = df_1m.set_index("dt")
+        agg = df_1m.resample("3min").agg(
+            {
+                "time": "first",
+                "open": "first",
+                "high": "max",
+                "low": "min",
+                "close": "last",
+                "volume": "sum",
+            }
+        ).dropna(subset=["open", "close"])
+        agg["dt"] = agg.index
+        return agg.reset_index(drop=True).tail(limit)
 
 
 def calc_rsi(series: pd.Series, period: int = RSI_PERIOD) -> pd.Series:
@@ -897,6 +943,13 @@ def calc_daily_vwap(df: pd.DataFrame) -> float:
     tp = (d["high"] + d["low"] + d["close"]) / 3.0
     v = d["volume"].sum()
     return float((tp * d["volume"]).sum() / v) if v > 0 else float(df["close"].iloc[-1])
+
+
+def calc_vol_spike(df: pd.DataFrame) -> float:
+    if len(df) < 22:
+        return 1.0
+    avg_vol = float(df["volume"].iloc[-21:-1].mean())
+    return float(df["volume"].iloc[-1] / avg_vol) if avg_vol > 0 else 1.0
 
 
 # --- 4-Source 2-Source Corroborated RSS News + Fear & Greed Breaker ---
@@ -1113,68 +1166,85 @@ def run_cycle():
             continue
 
         try:
+            df_3m = fetch_df_safe(cfg["spot_pair"], "3m", limit=120)
+            df_5m = fetch_df(cfg["spot_pair"], "5m", limit=120)
             df_15m = fetch_df(cfg["spot_pair"], "15m", limit=120)
             df_1h = fetch_df(cfg["spot_pair"], "1h", limit=80)
 
+            st_3m = int(calc_supertrend(df_3m).iloc[-1])
+            st_5m = int(calc_supertrend(df_5m).iloc[-1])
             st_15m = int(calc_supertrend(df_15m).iloc[-1])
             st_1h = int(calc_supertrend(df_1h).iloc[-1])
-            adx_15m = float(calc_adx(df_15m).iloc[-1])
-            rsi_15m = float(calc_rsi(df_15m["close"]).iloc[-1])
-            vwap = calc_daily_vwap(df_15m)
-            spot = float(df_15m["close"].iloc[-1])
-            atr_pct = float((calc_atr(df_15m).iloc[-1] / spot) * 100.0)
 
-            avg_vol = float(df_15m["volume"].iloc[-21:-1].mean())
-            vol_x = float(df_15m["volume"].iloc[-1] / avg_vol) if avg_vol > 0 else 1.0
+            adx_3m = float(calc_adx(df_3m).iloc[-1])
+            adx_5m = float(calc_adx(df_5m).iloc[-1])
+            adx_15m = float(calc_adx(df_15m).iloc[-1])
+
+            rsi_3m = float(calc_rsi(df_3m["close"]).iloc[-1])
+            rsi_5m = float(calc_rsi(df_5m["close"]).iloc[-1])
+            rsi_15m = float(calc_rsi(df_15m["close"]).iloc[-1])
+
+            vwap_3m = calc_daily_vwap(df_3m)
+            vwap_5m = calc_daily_vwap(df_5m)
+            vwap_15m = calc_daily_vwap(df_15m)
+
+            spot = float(df_3m["close"].iloc[-1])
+            atr_pct = float((calc_atr(df_5m).iloc[-1] / spot) * 100.0)
+
+            vol_3m = calc_vol_spike(df_3m)
+            vol_5m = calc_vol_spike(df_5m)
+            vol_15m = calc_vol_spike(df_15m)
+            vol_x = max(vol_3m, vol_5m, vol_15m)
+
             c_score = news_scores.get(asset, 0)
+
+            def _lbl(v: int) -> str:
+                return "BULL" if v == 1 else "BEAR"
 
             base_details = {
                 "Spot Price": f"INR {spot * USD_INR_RATE:,.2f}",
-                "Daily VWAP": f"INR {vwap * USD_INR_RATE:,.2f}",
-                "Supertrend 15m/1h": f"{'BULL' if st_15m == 1 else 'BEAR'} / {'BULL' if st_1h == 1 else 'BEAR'}",
-                "ADX (15m)": f"{adx_15m:.2f} (min {ADX_MIN_TREND})",
-                "RSI (15m)": f"{rsi_15m:.2f}",
-                "Volume Spike": f"{vol_x:.2f}x (min {VOLUME_SPIKE_MULT}x)",
-                "ATR (15m)": f"{atr_pct:.2f}% (max {MAX_ENTRY_ATR_PCT}%)",
+                "VWAP 3m/5m/15m": f"{vwap_3m * USD_INR_RATE:,.0f}/{vwap_5m * USD_INR_RATE:,.0f}/{vwap_15m * USD_INR_RATE:,.0f}",
+                "ST 3m/5m/15m/1h": f"{_lbl(st_3m)}/{_lbl(st_5m)}/{_lbl(st_15m)}/{_lbl(st_1h)}",
+                "ADX 3m/5m/15m": f"{adx_3m:.1f}/{adx_5m:.1f}/{adx_15m:.1f} (min {ADX_MIN_TREND})",
+                "RSI 3m/5m/15m": f"{rsi_3m:.1f}/{rsi_5m:.1f}/{rsi_15m:.1f}",
+                "Vol 3m/5m/15m": f"{vol_3m:.2f}x/{vol_5m:.2f}x/{vol_15m:.2f}x (min {VOLUME_SPIKE_MULT}x)",
+                "ATR (5m)": f"{atr_pct:.2f}% (max {MAX_ENTRY_ATR_PCT}%)",
                 "News Score": c_score,
                 "F&G Index": fng_val,
             }
 
             if atr_pct > MAX_ENTRY_ATR_PCT:
-                reason = f"15m ATR {atr_pct:.2f}% exceeds IV-crush guard max {MAX_ENTRY_ATR_PCT}%."
+                reason = f"5m ATR {atr_pct:.2f}% exceeds IV-crush guard max {MAX_ENTRY_ATR_PCT}%."
                 print(f"[IV Crush Guard] {asset} {reason}")
                 send_rejection_png(asset, "IV_CRUSH_GUARD", reason, base_details)
                 continue
 
             adaptive_sl_pct = round(max(MIN_OPT_SL_PCT, min(MAX_OPT_SL_PCT, atr_pct * 2.5)), 2)
 
+            bull_fast = (st_3m == 1 and st_5m == 1 and spot > vwap_3m and spot > vwap_5m and max(adx_3m, adx_5m) >= ADX_MIN_TREND and 48 <= rsi_5m <= 76)
+            bear_fast = (st_3m == -1 and st_5m == -1 and spot < vwap_3m and spot < vwap_5m and max(adx_3m, adx_5m) >= ADX_MIN_TREND and 24 <= rsi_5m <= 52)
+            htf_bull_ok = (st_15m == 1 or st_1h == 1) and spot >= vwap_15m * 0.995
+            htf_bear_ok = (st_15m == -1 or st_1h == -1) and spot <= vwap_15m * 1.005
+
             direction = None
-            if st_15m == 1 and st_1h == 1 and spot > vwap and adx_15m >= ADX_MIN_TREND and vol_x >= VOLUME_SPIKE_MULT and 50 <= rsi_15m <= 72 and c_score > -2:
+            if bull_fast and htf_bull_ok and vol_x >= VOLUME_SPIKE_MULT and c_score > -2:
                 direction = "CALL"
-            elif st_15m == -1 and st_1h == -1 and spot < vwap and adx_15m >= ADX_MIN_TREND and vol_x >= VOLUME_SPIKE_MULT and 28 <= rsi_15m <= 50 and c_score < 2:
+            elif bear_fast and htf_bear_ok and vol_x >= VOLUME_SPIKE_MULT and c_score < 2:
                 direction = "PUT"
 
             if not direction:
                 failed = []
-                if st_15m != st_1h:
-                    failed.append(f"ST 15m ({st_15m}) != ST 1h ({st_1h})")
-                if adx_15m < ADX_MIN_TREND:
-                    failed.append(f"ADX {adx_15m:.1f} < {ADX_MIN_TREND}")
+                if st_3m != st_5m:
+                    failed.append(f"ST 3m ({st_3m}) != ST 5m ({st_5m})")
+                if not htf_bull_ok and not htf_bear_ok:
+                    failed.append(f"HTF mismatch ST 15m/1h ({st_15m}/{st_1h})")
+                if max(adx_3m, adx_5m) < ADX_MIN_TREND:
+                    failed.append(f"Max ADX 3m/5m {max(adx_3m, adx_5m):.1f} < {ADX_MIN_TREND}")
                 if vol_x < VOLUME_SPIKE_MULT:
-                    failed.append(f"Vol {vol_x:.2f}x < {VOLUME_SPIKE_MULT}x")
-                if st_15m == 1 and spot <= vwap:
-                    failed.append("Spot <= VWAP (for CALL)")
-                if st_15m == -1 and spot >= vwap:
-                    failed.append("Spot >= VWAP (for PUT)")
-                if st_15m == 1 and not (50 <= rsi_15m <= 72):
-                    failed.append(f"RSI {rsi_15m:.1f} outside 50-72")
-                if st_15m == -1 and not (28 <= rsi_15m <= 50):
-                    failed.append(f"RSI {rsi_15m:.1f} outside 28-50")
-                if st_15m == 1 and c_score <= -2:
-                    failed.append(f"News score {c_score} <= -2")
-                if st_15m == -1 and c_score >= 2:
-                    failed.append(f"News score {c_score} >= 2")
-                reason = "Strategy filters not aligned: " + (", ".join(failed) if failed else "mixed conditions.")
+                    failed.append(f"Max Vol {vol_x:.2f}x < {VOLUME_SPIKE_MULT}x")
+                if c_score <= -2 or c_score >= 2:
+                    failed.append(f"News score {c_score}")
+                reason = "Multi-TF filters not aligned: " + (", ".join(failed) if failed else "mixed 3m/5m/15m/1h conditions.")
                 send_rejection_png(asset, "STRATEGY_FILTER", reason, base_details)
                 continue
 
@@ -1258,9 +1328,11 @@ def run_cycle():
                 continue
 
             time.sleep(5)
-            fresh = fetch_df(cfg["spot_pair"], "15m", limit=120)
-            if int(calc_supertrend(fresh).iloc[-1]) != (1 if direction == "CALL" else -1):
-                send_rejection_png(asset, "RECONFIRM_FAILED", "Supertrend flipped during 5s re-confirmation wait.", opt_details)
+            fresh_3m = fetch_df_safe(cfg["spot_pair"], "3m", limit=120)
+            fresh_5m = fetch_df(cfg["spot_pair"], "5m", limit=120)
+            expected_dir = 1 if direction == "CALL" else -1
+            if int(calc_supertrend(fresh_3m).iloc[-1]) != expected_dir or int(calc_supertrend(fresh_5m).iloc[-1]) != expected_dir:
+                send_rejection_png(asset, "RECONFIRM_FAILED", "3m/5m Supertrend flipped during 5s re-confirmation wait.", opt_details)
                 continue
 
             order_res = place_limit_order_and_verify(
