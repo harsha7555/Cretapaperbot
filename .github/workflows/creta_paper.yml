@@ -25,6 +25,26 @@ on:
         description: "Paper trading capital in INR"
         default: "100000"
         required: false
+      min_hours_to_expiry:
+        description: "Minimum hours left to option expiry (paper testing)"
+        default: "4.0"
+        required: false
+      adx_min_trend:
+        description: "Minimum ADX trend threshold (paper testing)"
+        default: "15.0"
+        required: false
+      volume_spike_mult:
+        description: "Minimum volume spike multiplier (paper testing)"
+        default: "0.05"
+        required: false
+      max_spread_pct:
+        description: "Max option bid-ask spread % (paper testing)"
+        default: "1.5"
+        required: false
+      min_option_delta:
+        description: "Minimum |Delta| for option selection (paper testing)"
+        default: "0.35"
+        required: false
 
 permissions:
   contents: write
@@ -55,7 +75,7 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq fonts-dejavu-core
           pip install requests feedparser pandas numpy pillow
 
-      - name: Run CRETA v6 Paper Trade (350-min continuous burst, 15s checks)
+      - name: Run CRETA v6 Paper Trade (350-min continuous burst, 3m/5m/15m/1h)
         env:
           DRY_RUN: "true"
           IP_BOUND_CONFIRMED: "false"
@@ -67,6 +87,11 @@ jobs:
           TRADE_START_IST: ${{ github.event.inputs.trade_start_ist || vars.TRADE_START_IST || '' }}
           TRADE_END_IST: ${{ github.event.inputs.trade_end_ist || vars.TRADE_END_IST || '' }}
           CRETA_CAPITAL_INR: ${{ github.event.inputs.capital_inr || '100000' }}
+          MIN_HOURS_TO_EXPIRY: ${{ github.event.inputs.min_hours_to_expiry || vars.MIN_HOURS_TO_EXPIRY || '4.0' }}
+          ADX_MIN_TREND: ${{ github.event.inputs.adx_min_trend || vars.ADX_MIN_TREND || '15.0' }}
+          VOLUME_SPIKE_MULT: ${{ github.event.inputs.volume_spike_mult || vars.VOLUME_SPIKE_MULT || '0.05' }}
+          MAX_SPREAD_PCT: ${{ github.event.inputs.max_spread_pct || vars.MAX_SPREAD_PCT || '1.5' }}
+          MIN_OPTION_DELTA: ${{ github.event.inputs.min_option_delta || vars.MIN_OPTION_DELTA || '0.35' }}
           REJECTION_PNG_COOLDOWN_MIN: "30"
         run: python CRETA_bot.py --burst-minutes 350
 
