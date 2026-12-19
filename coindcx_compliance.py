@@ -1,77 +1,120 @@
-"""
-coindcx_compliance.py - CoinDCX Options Fee, Refund & Compliance Validator (INR)
-Matches the exact function signature imported by CRETA_bot.py v6.
+name: CRETA Bot v6 Paper Trade (INR - BTC/ETH/SOL)
 
-Key CoinDCX Options Rules (as published on coindcx.com/fees & support docs):
-  - Maker / Taker fee: 0.01% of notional value (Qty x Index Price), + 18% GST
-  - Fee cap (incl. GST): 4% of premium traded value
-  - Daily fee refund: Up to ₹15,000/day while cumulative notional volume < $1,000,000 USDT
-  - Delivery fee: BTC/ETH 0.0127%, SOL 0.0169% (capped at 12.5% of premium incl. GST);
-                  Daily expiry options incur no delivery fee
-"""
+on:
+  schedule:
+    - cron: "0 */6 * * *"   # 24/7 operation: chains ~6-hour bursts (350 min) every 6 hours
+  workflow_dispatch:
+    inputs:
+      trade_start_date_ist:
+        description: "Trade window START DATE in IST (YYYY-MM-DD, e.g. 2026-12-19; blank = all dates)"
+        default: ""
+        required: false
+      trade_end_date_ist:
+        description: "Trade window END DATE in IST (YYYY-MM-DD, e.g. 2026-12-25; blank = all dates)"
+        default: ""
+        required: false
+      trade_start_ist:
+        description: "Trade window START TIME in IST (HH:MM, e.g. 09:30; blank = 24/7)"
+        default: ""
+        required: false
+      trade_end_ist:
+        description: "Trade window END TIME in IST (HH:MM, e.g. 23:30; blank = 24/7)"
+        default: ""
+        required: false
+      capital_inr:
+        description: "Paper trading capital in INR"
+        default: "100000"
+        required: false
+      min_hours_to_expiry:
+        description: "Minimum hours left to option expiry (paper testing)"
+        default: "4.0"
+        required: false
+      adx_min_trend:
+        description: "Minimum ADX trend threshold (paper testing)"
+        default: "15.0"
+        required: false
+      volume_spike_mult:
+        description: "Minimum volume spike multiplier (paper testing)"
+        default: "0.05"
+        required: false
+      max_spread_pct:
+        description: "Max option bid-ask spread % (paper testing)"
+        default: "1.5"
+        required: false
+      min_option_delta:
+        description: "Minimum |Delta| for option selection (paper testing)"
+        default: "0.35"
+        required: false
+      market_details_endpoint:
+        description: "CoinDCX market details endpoint (/exchange/v1/markets_details or /exchange/v1/market_details)"
+        default: "/exchange/v1/markets_details"
+        required: false
+      options_order_endpoint:
+        description: "CoinDCX order create endpoint"
+        default: "/exchange/v1/orders/create"
+        required: false
 
-MAKER_TAKER_FEE_RATE = 0.0001       # 0.01% of notional value
-GST_RATE = 0.18                     # 18% GST on trading fees
-PREMIUM_FEE_CAP_PCT = 0.04          # 4% max of premium traded value (incl. GST)
-REFUND_VOLUME_LIMIT_USDT = 1_000_000.0
-DAILY_REFUND_CAP_INR = 15_000.0
+permissions:
+  contents: write
 
+jobs:
+  paper_trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - name: Checkout code (main)
+        uses: actions/checkout@v4
 
-def validate_coindcx_trade(
-    asset: str,
-    direction: str,
-    alloc_inr: float,
-    qty: float,
-    index_price_inr: float,
-    est_premium_inr: float,
-    remaining_capital_inr: float,
-    usd_inr_rate: float = 92.37,
-    is_daily_expiry: bool = True,
-    lifetime_notional_usdt: float = 0.0,
-    daily_refunded_inr: float = 0.0,
-    kyc_bav_verified: bool = True,
-    is_live_api: bool = False,
-    ip_bound_confirmed: bool = False,
-) -> tuple[bool, str, dict]:
-    """
-    Validates capital, live API IP-binding guardrails, CoinDCX options fees + 18% GST,
-    4% premium cap, and daily refund eligibility (up to 1M USDT volume / ₹15,000 daily).
-    """
-    if alloc_inr <= 0 or qty <= 0:
-        return False, "Invalid allocation or quantity.", {}
+      - name: Restore state from dedicated state branch
+        run: |
+          git fetch origin state 2>/dev/null || true
+          if git rev-parse --verify origin/state >/dev/null 2>&1; then
+            git show origin/state:creta_state.json > creta_state.json 2>/dev/null || true
+            git show origin/state:creta_auto_trades.csv > creta_auto_trades.csv 2>/dev/null || true
+          fi
 
-    if alloc_inr > remaining_capital_inr:
-        return False, f"Allocation ₹{alloc_inr:,.2f} exceeds remaining capital ₹{remaining_capital_inr:,.2f}.", {}
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
 
-    if is_live_api:
-        if not kyc_bav_verified:
-            return False, "Blocked: KYC & BAV verification required for live CoinDCX trading.", {}
-        if not ip_bound_confirmed:
-            return False, "Blocked: Confirm static IP binding (IP_BOUND_CONFIRMED=true) for live API.", {}
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-dejavu-core
+          pip install requests feedparser pandas numpy pillow
 
-    notional_inr = qty * index_price_inr
-    notional_usdt = notional_inr / max(usd_inr_rate, 1.0)
-    premium_value_inr = qty * est_premium_inr
+      - name: Run CRETA v6 Paper Trade (BTC/ETH/SOL, 350-min burst, 3m/5m/15m/1h)
+        env:
+          DRY_RUN: "true"
+          IP_BOUND_CONFIRMED: "false"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
+          TRADE_START_DATE_IST: ${{ github.event.inputs.trade_start_date_ist || vars.TRADE_START_DATE_IST || '' }}
+          TRADE_END_DATE_IST: ${{ github.event.inputs.trade_end_date_ist || vars.TRADE_END_DATE_IST || '' }}
+          TRADE_START_IST: ${{ github.event.inputs.trade_start_ist || vars.TRADE_START_IST || '' }}
+          TRADE_END_IST: ${{ github.event.inputs.trade_end_ist || vars.TRADE_END_IST || '' }}
+          CRETA_CAPITAL_INR: ${{ github.event.inputs.capital_inr || '100000' }}
+          MIN_HOURS_TO_EXPIRY: ${{ github.event.inputs.min_hours_to_expiry || vars.MIN_HOURS_TO_EXPIRY || '4.0' }}
+          ADX_MIN_TREND: ${{ github.event.inputs.adx_min_trend || vars.ADX_MIN_TREND || '15.0' }}
+          VOLUME_SPIKE_MULT: ${{ github.event.inputs.volume_spike_mult || vars.VOLUME_SPIKE_MULT || '0.05' }}
+          MAX_SPREAD_PCT: ${{ github.event.inputs.max_spread_pct || vars.MAX_SPREAD_PCT || '1.5' }}
+          MIN_OPTION_DELTA: ${{ github.event.inputs.min_option_delta || vars.MIN_OPTION_DELTA || '0.35' }}
+          MARKET_DETAILS_ENDPOINT: ${{ github.event.inputs.market_details_endpoint || vars.MARKET_DETAILS_ENDPOINT || '/exchange/v1/markets_details' }}
+          OPTIONS_ORDER_ENDPOINT: ${{ github.event.inputs.options_order_endpoint || vars.OPTIONS_ORDER_ENDPOINT || '/exchange/v1/orders/create' }}
+          REJECTION_PNG_COOLDOWN_MIN: "30"
+        run: python CRETA_bot.py --burst-minutes 350
 
-    raw_fee_with_gst = notional_inr * MAKER_TAKER_FEE_RATE * (1.0 + GST_RATE)
-    cap_fee_inr = premium_value_inr * PREMIUM_FEE_CAP_PCT if premium_value_inr > 0 else raw_fee_with_gst
-    upfront_fee_inr = round(min(raw_fee_with_gst, cap_fee_inr), 2)
-
-    if lifetime_notional_usdt < REFUND_VOLUME_LIMIT_USDT:
-        remaining_daily_refund = max(0.0, DAILY_REFUND_CAP_INR - daily_refunded_inr)
-        expected_refund_inr = round(min(upfront_fee_inr, remaining_daily_refund), 2)
-    else:
-        expected_refund_inr = 0.0
-
-    net_fee_inr = round(upfront_fee_inr - expected_refund_inr, 2)
-    delivery_note = "No delivery fee (Daily Expiry)" if is_daily_expiry else "Delivery fee applies if ITM at expiry"
-
-    fee_info = {
-        "notional_inr": round(notional_inr, 2),
-        "notional_usdt": round(notional_usdt, 2),
-        "upfront_fee_inr": upfront_fee_inr,
-        "expected_refund_inr": expected_refund_inr,
-        "net_fee_inr": net_fee_inr,
-        "delivery_note": delivery_note,
-    }
-    return True, "OK", fee_info
+      - name: Save state to dedicated state branch (keeps main clean)
+        run: |
+          mkdir -p /tmp/creta_state
+          cp -f creta_state.json creta_auto_trades.csv /tmp/creta_state/ 2>/dev/null || true
+          git config user.name "CRETA-Bot"
+          git config user.email "bot@users.noreply.github.com"
+          git checkout --orphan state_tmp
+          git rm -rf . >/dev/null 2>&1 || true
+          cp -f /tmp/creta_state/* . 2>/dev/null || true
+          if [ -f creta_state.json ] || [ -f creta_auto_trades.csv ]; then
+            git add creta_state.json creta_auto_trades.csv 2>/dev/null || true
+            git diff --cached --quiet || (git commit -m "Update CRETA v6 paper state [skip ci]" && git push -f origin state_tmp:state)
+          fi
