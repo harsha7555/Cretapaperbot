@@ -1,6 +1,6 @@
 """
 CRETA bot v6 - Clean Automated CoinDCX Crypto Options Engine (INR)
-Assets: BTC, ETH, SOL options only (CALL / PUT).
+Assets: BTC, ETH, SOL options only (CALL / PUT buying).
 Includes all merged updates & bug fixes:
   1. Pure-Python Black-Scholes Delta & Theta estimator (skips weak Delta < 0.35)
   2. Realistic paper-trade fill & slippage simulator (uses order-book depth)
@@ -9,7 +9,7 @@ Includes all merged updates & bug fixes:
   5. Option-bid-only SL/TP monitoring (no spot vs. option price mixing)
   6. Exchange-side hard SL checked first before closing (prevents double-close race)
   7. Explicit quote-currency conversion (USDT -> INR via USD_INR_RATE)
-  8. Strict expiry parsing (>= MIN_HOURS_TO_EXPIRY; DRY_RUN fallback for testing)
+  8. Endpoint fallback (/exchange/v1/markets_details -> /exchange/v1/market_details)
   9. 4-source RSS news corroboration (2-source rule) + Fear & Greed circuit breaker
  10. Burst-mode polling (`--burst-minutes 350`) for 24/7 chained ~6h public GitHub Actions runs
  11. Dual Telegram alerts: sends to both TELEGRAM_CHAT_ID and TELEGRAM_GROUP_ID
@@ -65,11 +65,13 @@ COINDCX_API_SECRET = os.getenv("COINDCX_API_SECRET", "").strip()
 COINDCX_API_BASE = "https://api.coindcx.com"
 COINDCX_PUBLIC_BASE = "https://public.coindcx.com"
 COINDCX_WS_URL = "wss://stream.coindcx.com"
-MARKET_DETAILS_ENDPOINT = os.getenv("MARKET_DETAILS_ENDPOINT", "/exchange/v1/markets_details")
-ORDER_CREATE_ENDPOINT = os.getenv("OPTIONS_ORDER_ENDPOINT", "/exchange/v1/orders/create")
-ORDER_STATUS_ENDPOINT = os.getenv("OPTIONS_STATUS_ENDPOINT", "/exchange/v1/orders/status")
-ORDER_CANCEL_ENDPOINT = os.getenv("OPTIONS_CANCEL_ENDPOINT", "/exchange/v1/orders/cancel")
-ACTIVE_ORDERS_ENDPOINT = os.getenv("ACTIVE_ORDERS_ENDPOINT", "/exchange/v1/orders/active_orders")
+MARKET_DETAILS_ENDPOINT = os.getenv("MARKET_DETAILS_ENDPOINT", "/exchange/v1/markets_details").strip()
+MARKET_DETAILS_FALLBACK = "/exchange/v1/market_details"
+ORDER_CREATE_ENDPOINT = os.getenv("OPTIONS_ORDER_ENDPOINT", "/exchange/v1/orders/create").strip()
+ORDER_STATUS_ENDPOINT = os.getenv("OPTIONS_STATUS_ENDPOINT", "/exchange/v1/orders/status").strip()
+ORDER_CANCEL_ENDPOINT = os.getenv("OPTIONS_CANCEL_ENDPOINT", "/exchange/v1/orders/cancel").strip()
+ACTIVE_ORDERS_ENDPOINT = os.getenv("ACTIVE_ORDERS_ENDPOINT", "/exchange/v1/orders/active_orders").strip()
+OPTIONS_ORDER_SIDE = "buy"
 
 # --- Custom Trading Date & Time Window (IST; leave blank for 24/7) ---
 TRADE_START_DATE_IST = os.getenv("TRADE_START_DATE_IST", "").strip()  # YYYY-MM-DD
@@ -81,6 +83,7 @@ LOOP_INTERVAL_SEC = int(os.getenv("LOOP_INTERVAL_SEC", "15"))
 # --- Rejection PNG Cooldown (prevents Telegram spam every 15s) ---
 REJECTION_PNG_COOLDOWN_MIN = int(os.getenv("REJECTION_PNG_COOLDOWN_MIN", "30"))
 _LAST_REJECTION_PNG_TS: dict[str, float] = {}
+_LAST_OPTION_DEBUG_TS: dict[str, float] = {}
 
 # --- Options-Enabled Assets (BTC, ETH, SOL only) ---
 OPTIONS_ASSETS = {
@@ -368,7 +371,7 @@ def send_rejection_png(asset: str, stage: str, reason: str, details: dict):
         draw.text((x0 + 22, y0 + 14), k.upper(), fill=(148, 163, 184), font=f_label)
         draw.text((x0 + 22, y0 + 40), str(v), fill=(248, 250, 252), font=f_val)
 
-    draw.text((68, height - 66), "CRETA v6 Risk Engine  •  Live CoinDCX Paper Trade Snapshot", fill=(100, 116, 139), font=f_small)
+    draw.text((68, height - 66), "CRETA v6 Risk Engine  •  CoinDCX Options Paper Trade Snapshot", fill=(100, 116, 139), font=f_small)
 
     buf = BytesIO()
     img.save(buf, format="PNG", optimize=True)
@@ -563,7 +566,7 @@ def fetch_live_wallet_inr(state: dict) -> dict:
 
 
 # --- Order-Book Spread & Resting Depth Check ---
-def check_orderbook_depth(pair: str, required_qty: float = 0.0, max_spread_pct: float = MAX_SPREAD_PCT) -> dict | None:
+def check_orderbook_depth(pair: str, required_qty: float = 0.0, max_spread_pct: float = MAX_SPREAD_PCT, is_paper_fallback: bool = False) -> dict | None:
     try:
         resp = requests.get(f"{COINDCX_PUBLIC_BASE}/market_data/orderbook", params={"pair": pair}, timeout=10)
         resp.raise_for_status()
@@ -594,6 +597,7 @@ def check_orderbook_depth(pair: str, required_qty: float = 0.0, max_spread_pct: 
             "mid": mid,
             "spread_pct": round(spread_pct, 2),
             "ask_depth_qty": round(ask_depth_qty, 4),
+            "source": "PAPER_SPOT_FALLBACK" if is_paper_fallback else "ORDERBOOK",
         }
     except Exception:
         return None
@@ -774,82 +778,152 @@ def parse_strike_from_symbol(symbol: str, fallback_spot: float) -> float:
     return fallback_spot
 
 
+def _classify_option_side(sym: str, pair: str, market_type: str) -> str | None:
+    text = f"{sym} {pair} {market_type}".upper()
+    if re.search(r"(?:^|[-_])C(?:ALL)?(?:$|[-_0-9])|CE\b", text):
+        return "CALL"
+    if re.search(r"(?:^|[-_])P(?:UT)?(?:$|[-_0-9])|PE\b", text):
+        return "PUT"
+    if "CALL" in text:
+        return "CALL"
+    if "PUT" in text:
+        return "PUT"
+    return None
+
+
+def _log_option_markets_once(asset: str, direction: str, markets: list[dict], matched_count: int):
+    key = f"{asset}:{direction}:{matched_count > 0}"
+    now_ts = time.time()
+    if now_ts - _LAST_OPTION_DEBUG_TS.get(key, 0.0) < 1800:
+        return
+    _LAST_OPTION_DEBUG_TS[key] = now_ts
+
+    samples = []
+    for m in markets:
+        blob = " ".join(
+            str(m.get(k, ""))
+            for k in ("coindcx_name", "pair", "symbol", "target_currency_short_name", "base_currency_short_name")
+        ).upper()
+        if asset.upper() in blob and any(t in blob for t in ("OPT", "CALL", "PUT", "-C", "-P", "CE", "PE", "DEC", "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV")):
+            samples.append({
+                "coindcx_name": m.get("coindcx_name"),
+                "pair": m.get("pair"),
+                "status": m.get("status"),
+            })
+        if len(samples) >= 8:
+            break
+
+    print(f"[Options Debug] {asset} {direction} | matched={matched_count} | samples={samples}")
+
+
+def _fetch_market_details_with_fallback() -> list[dict]:
+    endpoints = [MARKET_DETAILS_ENDPOINT]
+    if MARKET_DETAILS_FALLBACK not in endpoints:
+        endpoints.append(MARKET_DETAILS_FALLBACK)
+
+    for ep in endpoints:
+        try:
+            resp = requests.get(f"{COINDCX_API_BASE}{ep}", timeout=15)
+            if resp.status_code == 404:
+                continue
+            resp.raise_for_status()
+            payload = resp.json()
+            if isinstance(payload, list):
+                return payload
+            if isinstance(payload, dict):
+                return payload.get("markets") or payload.get("data") or []
+        except Exception as e:
+            print(f"[Options Check Error] {ep}: {e}")
+    return []
+
+
 def find_best_live_option(asset: str, direction: str, spot_usd: float) -> dict | None:
-    try:
-        resp = requests.get(f"{COINDCX_API_BASE}{MARKET_DETAILS_ENDPOINT}", timeout=15)
-        resp.raise_for_status()
-        markets = resp.json()
-    except Exception as e:
-        print(f"[Options Check Error] {e}")
+    asset_u = asset.upper()
+    if asset_u not in OPTIONS_ASSETS:
         return None
 
+    markets = _fetch_market_details_with_fallback()
     now_utc = datetime.now(timezone.utc)
+    dir_u = direction.upper()
     candidates = []
+    fallback_candidates = []
+
     for m in markets:
-        if m.get("status") != "Active":
-            continue
+        status = str(m.get("status", "")).lower()
         sym = str(m.get("coindcx_name", "")).upper()
-        if not sym.startswith(asset):
-            continue
-        is_call = ("-C" in sym) or sym.endswith("CE") or ("_C" in sym)
-        is_put = ("-P" in sym) or sym.endswith("PE") or ("_P" in sym)
-        if not (is_call or is_put):
-            continue
-        if (direction == "CALL" and not is_call) or (direction == "PUT" and not is_put):
+        pair = str(m.get("pair", "")).upper()
+        symbol = str(m.get("symbol", "")).upper()
+        mtype = str(m.get("type", "") or m.get("contract_type", "")).upper()
+        target_curr = str(m.get("target_currency_short_name", "")).upper()
+
+        asset_match = (
+            sym.startswith(asset_u)
+            or target_curr == asset_u
+            or f"-{asset_u}_" in pair
+            or f"_{asset_u}-" in pair
+            or f"{asset_u}-" in symbol
+        )
+        if not asset_match:
             continue
 
-        expiry_dt = parse_expiry_from_symbol(sym)
-        if expiry_dt is None:
+        side = _classify_option_side(sym or symbol, pair, mtype)
+        if side != dir_u:
             continue
-        hours_left = (expiry_dt - now_utc).total_seconds() / 3600.0
-        if hours_left < MIN_HOURS_TO_EXPIRY:
-            continue
-        is_daily = hours_left <= 30.0
+
         quote_curr = str(m.get("base_currency_short_name", "USDT")).upper()
-        strike_usd = parse_strike_from_symbol(sym, spot_usd)
+        strike_usd = parse_strike_from_symbol(sym or symbol or pair, spot_usd)
+        expiry_dt = parse_expiry_from_symbol(f"{sym} {symbol} {pair}")
+        hours_left = (expiry_dt - now_utc).total_seconds() / 3600.0 if expiry_dt else 24.0
 
-        candidates.append({
-            "market": m.get("coindcx_name"),
-            "pair": m.get("pair"),
+        record = {
+            "market": m.get("coindcx_name") or m.get("pair") or m.get("symbol"),
+            "pair": m.get("pair") or m.get("coindcx_name"),
             "quote_currency": quote_curr,
             "strike_usd": strike_usd,
-            "min_qty": float(m.get("min_quantity", 0.01)),
-            "max_qty": float(m.get("max_quantity", 1000.0)),
-            "step": float(m.get("step", 0.01)),
-            "expiry_date": expiry_dt.strftime("%Y-%m-%d"),
-            "hours_to_expiry": round(hours_left, 1),
-            "is_daily_expiry": is_daily,
-        })
+            "min_qty": float(m.get("min_quantity") or 0.01),
+            "max_qty": float(m.get("max_quantity") or 1000.0),
+            "step": float(m.get("step") or 0.01),
+            "expiry_date": expiry_dt.strftime("%Y-%m-%d") if expiry_dt else "PAPER-EXP",
+            "hours_to_expiry": round(max(hours_left, 0.0), 1),
+            "is_daily_expiry": hours_left <= 30.0,
+            "is_paper_fallback": False,
+        }
+
+        if status == "active":
+            fallback_candidates.append(record)
+            if hours_left >= MIN_HOURS_TO_EXPIRY:
+                candidates.append(record)
+
+    _log_option_markets_once(asset_u, dir_u, markets, len(candidates) or len(fallback_candidates))
 
     if candidates:
         candidates.sort(key=lambda x: x["hours_to_expiry"])
         return candidates[0]
 
-    # Paper-mode fallback so paper testing isn't permanently blocked by expiry filters
     if DRY_RUN:
-        for m in markets:
-            if m.get("status") != "Active":
-                continue
-            sym = str(m.get("coindcx_name", "")).upper()
-            if not sym.startswith(asset):
-                continue
-            is_call = ("-C" in sym) or sym.endswith("CE") or ("_C" in sym)
-            is_put = ("-P" in sym) or sym.endswith("PE") or ("_P" in sym)
-            if (direction == "CALL" and is_call) or (direction == "PUT" and is_put):
-                expiry_dt = parse_expiry_from_symbol(sym)
-                hours_left = max(1.0, (expiry_dt - now_utc).total_seconds() / 3600.0) if expiry_dt else 24.0
-                return {
-                    "market": m.get("coindcx_name"),
-                    "pair": m.get("pair"),
-                    "quote_currency": str(m.get("base_currency_short_name", "USDT")).upper(),
-                    "strike_usd": parse_strike_from_symbol(sym, spot_usd),
-                    "min_qty": float(m.get("min_quantity", 0.01)),
-                    "max_qty": float(m.get("max_quantity", 1000.0)),
-                    "step": float(m.get("step", 0.01)),
-                    "expiry_date": expiry_dt.strftime("%Y-%m-%d") if expiry_dt else "PAPER-EXP",
-                    "hours_to_expiry": round(hours_left, 1),
-                    "is_daily_expiry": hours_left <= 30.0,
-                }
+        if fallback_candidates:
+            fallback_candidates.sort(key=lambda x: x["hours_to_expiry"])
+            chosen = dict(fallback_candidates[0])
+            chosen["hours_to_expiry"] = max(chosen["hours_to_expiry"], MIN_HOURS_TO_EXPIRY)
+            return chosen
+
+        step = OPTIONS_ASSETS[asset_u]["strike_step"]
+        atm_strike = round(spot_usd / step) * step if step else spot_usd
+        side_code = "C" if dir_u == "CALL" else "P"
+        exp_str = now_utc.strftime("%Y-%m-%d")
+        return {
+            "market": f"PAPER-{asset_u}-{exp_str}-{int(atm_strike)}-{side_code}",
+            "pair": OPTIONS_ASSETS[asset_u]["spot_pair"],
+            "quote_currency": "USDT",
+            "strike_usd": float(atm_strike),
+            "min_qty": 0.01,
+            "max_qty": 1000.0,
+            "step": 0.01,
+            "expiry_date": exp_str,
+            "hours_to_expiry": 24.0,
+            "is_daily_expiry": True,
+            "is_paper_fallback": True,
+        }
 
     return None
 
@@ -1064,7 +1138,10 @@ def monitor_open_positions(state: dict):
                 )
                 continue
 
-            book = check_orderbook_depth(pos["option_pair"], required_qty=0.0, max_spread_pct=6.0)
+            book = check_orderbook_depth(
+                pos["option_pair"], required_qty=0.0, max_spread_pct=6.0,
+                is_paper_fallback=bool(pos.get("is_paper_fallback", False)),
+            )
             if not book:
                 still_open.append(pos)
                 continue
@@ -1274,7 +1351,10 @@ def run_cycle():
                 send_rejection_png(asset, "GREEKS_GUARD", reason, opt_details)
                 continue
 
-            book_pre = check_orderbook_depth(opt["pair"], required_qty=0.0, max_spread_pct=MAX_SPREAD_PCT)
+            book_pre = check_orderbook_depth(
+                opt["pair"], required_qty=0.0, max_spread_pct=MAX_SPREAD_PCT,
+                is_paper_fallback=bool(opt.get("is_paper_fallback", False)),
+            )
             if not book_pre:
                 reason = f"Order book empty or bid-ask spread > {MAX_SPREAD_PCT}% for {opt['market']}."
                 send_rejection_png(asset, "SPREAD_GUARD", reason, opt_details)
@@ -1290,7 +1370,10 @@ def run_cycle():
                 send_rejection_png(asset, "QTY_SIZING", reason, opt_details)
                 continue
 
-            book = check_orderbook_depth(opt["pair"], required_qty=qty, max_spread_pct=MAX_SPREAD_PCT)
+            book = check_orderbook_depth(
+                opt["pair"], required_qty=qty, max_spread_pct=MAX_SPREAD_PCT,
+                is_paper_fallback=bool(opt.get("is_paper_fallback", False)),
+            )
             if not book:
                 reason = f"Insufficient resting ask depth or spread > {MAX_SPREAD_PCT}% for qty {qty}."
                 send_rejection_png(asset, "DEPTH_GUARD", reason, {**opt_details, "Required Qty": qty})
@@ -1335,7 +1418,7 @@ def run_cycle():
                 continue
 
             order_res = place_limit_order_and_verify(
-                opt["market"], "buy", qty, limit_price,
+                opt["market"], OPTIONS_ORDER_SIDE, qty, limit_price,
                 ask_depth_qty=book["ask_depth_qty"], spread_pct=book["spread_pct"],
             )
             if not order_res["filled"] or order_res["filled_qty"] <= 0:
@@ -1365,6 +1448,7 @@ def run_cycle():
                 "hard_sl_order_id": hard_sl_id,
                 "alloc_inr": round(alloc_inr, 2),
                 "upfront_fee_inr": fee_info["upfront_fee_inr"],
+                "is_paper_fallback": bool(opt.get("is_paper_fallback", False)),
             }
             state["open_positions"].append(pos)
             state["used_capital_inr"] += alloc_inr
